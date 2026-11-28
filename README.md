@@ -4,6 +4,14 @@ App de comunicação P2P no estilo Discord (amigos, servidores, chat, voz, víde
 tela e arquivos), 100% Rust, sem servidor central. Irmão do
 [Belfry](https://github.com/ludoviciphilip/belfry).
 
+![Conversa](docs/conversa.png)
+
+| Boas-vindas | Frase de recuperação |
+|---|---|
+| ![](docs/boas-vindas.png) | ![](docs/frase.png) |
+
+**Downloads:** veja [Releases](https://github.com/ludoviciphilip/carillon/releases).
+
 ```
 crates/
   carillon/         app (interface Iced)
