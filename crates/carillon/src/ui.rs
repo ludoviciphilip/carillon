@@ -38,6 +38,7 @@ icons! {
     arrow_down => "arrow-down", scroll => "scroll-text", palette => "palette",
     mic => "mic", mic_off => "mic-off", headphones => "headphones", headphone_off => "headphone-off",
     phone => "phone", phone_off => "phone-off", phone_in => "phone-incoming", signal => "signal",
+    volume_x => "volume-x",
 }
 
 pub fn icon<'a>(h: &svg::Handle, size: f32, color: Color) -> Svg<'a> {

@@ -540,6 +540,16 @@ mod tests {
         let tail = &rec[rec.len() - RATE as usize / 5..];
         let rms = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
         assert!(rms < 0.01, "mudo silencia (rms {rms})");
+        // ensurdecer e voltar (o bug da 0.4.0): volta a transmitir
+        a.set_deafened(true);
+        thread::sleep(Duration::from_millis(200));
+        a.set_deafened(false);
+        a.set_muted(false);
+        thread::sleep(Duration::from_millis(900));
+        let rec = b.recorded();
+        let tail = &rec[rec.len() - RATE as usize / 2..];
+        let rms = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
+        assert!(rms > 0.05, "voltou a transmitir (rms {rms})");
         a.stop();
         b.stop();
     }

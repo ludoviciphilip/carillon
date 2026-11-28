@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/carillon-probe", "crates/carillon-core", "crates/carillon-voice", "crates/carillon"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 license = "MIT"
 

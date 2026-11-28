@@ -10,7 +10,7 @@ use carillon_core::{EndpointId, Event, Participant, Room};
 use carillon_voice::{CaptureOpts, Engine, Input, Levels, Output, chime};
 use iced::{
     Alignment, Element, Length, Task,
-    widget::{button, column, container, row, space, text, tooltip},
+    widget::{button, column, container, row, slider, space, text, tooltip},
 };
 
 use crate::{
@@ -30,6 +30,43 @@ pub enum VMsg {
     Mute,
     Deaf,
     Tick,
+    /// Abre/fecha o cartão de volume de alguém.
+    OpenVol(Option<EndpointId>),
+    SetVol(EndpointId, f32),
+}
+
+/// Estado do mudo/surdo (como no Discord): ensurdecer também silencia o microfone e,
+/// ao voltar a ouvir, o microfone volta ao que era antes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MuteState {
+    pub muted: bool,
+    pub deaf: bool,
+    /// Estava mudo antes de ensurdecer?
+    pub muted_before_deaf: bool,
+}
+
+impl MuteState {
+    pub fn toggle_mute(self) -> Self {
+        if self.deaf {
+            // clicar no microfone ensurdecido = volta a ouvir e a falar
+            MuteState { muted: false, deaf: false, muted_before_deaf: false }
+        } else {
+            MuteState { muted: !self.muted, ..self }
+        }
+    }
+
+    pub fn toggle_deaf(self) -> Self {
+        if self.deaf {
+            MuteState { muted: self.muted_before_deaf, deaf: false, muted_before_deaf: false }
+        } else {
+            MuteState { muted: true, deaf: true, muted_before_deaf: self.muted }
+        }
+    }
+
+    /// O motor não deve transmitir.
+    pub fn silent(&self) -> bool {
+        self.muted || self.deaf
+    }
 }
 
 #[derive(Default)]
@@ -43,6 +80,9 @@ pub struct VoiceUi {
     /// A chamada direta chegou a ter os dois (para saber quando o outro desligou).
     dm_connected: bool,
     pub ringing: Vec<(EndpointId, Room)>,
+    pub mute: MuteState,
+    pub vol_open: Option<EndpointId>,
+    shot_vol: bool,
 }
 
 impl VoiceUi {
@@ -103,10 +143,10 @@ impl App {
         let engine = Engine::start(cfg, move |p| n2.voice_send(&p)).map_err(|e| format!("{e:#}"))?;
         let e2 = engine.clone();
         n.set_voice_sink(Some(Arc::new(move |u: EndpointId, p: &[u8]| e2.push(*u.as_bytes(), p))));
-        let st = n.voice_state();
-        engine.set_muted(st.muted || st.deaf);
-        engine.set_deafened(st.deaf);
+        engine.set_muted(self.vc.mute.silent());
+        engine.set_deafened(self.vc.mute.deaf);
         self.vc.engine = Some(engine);
+        self.apply_volumes();
         Ok(())
     }
 
@@ -189,26 +229,35 @@ impl App {
                     self.chime(chime::Kind::Leave, 0.6);
                 }
             }
-            VMsg::Mute => {
-                let st = n.voice_state();
-                // tirar o mudo também tira o surdo (como no Discord)
-                let (muted, deaf) = if st.muted || st.deaf { (false, false) } else { (true, false) };
-                n.voice_set_flags(muted, deaf);
+            VMsg::Mute | VMsg::Deaf => {
+                let m = if matches!(m, VMsg::Mute) { self.vc.mute.toggle_mute() } else { self.vc.mute.toggle_deaf() };
+                self.vc.mute = m;
+                n.voice_set_flags(m.muted, m.deaf);
                 if let Some(e) = &self.vc.engine {
-                    e.set_muted(muted || deaf);
-                    e.set_deafened(deaf);
+                    e.set_muted(m.silent());
+                    e.set_deafened(m.deaf);
                 }
             }
-            VMsg::Deaf => {
-                let st = n.voice_state();
-                let deaf = !st.deaf;
-                n.voice_set_flags(deaf || (st.muted && !st.deaf), deaf);
+            VMsg::OpenVol(u) => self.vc.vol_open = u,
+            VMsg::SetVol(u, v) => {
+                let v = (v / 5.0).round() * 5.0 / 100.0; // passos de 5%
+                let _ = n.set_setting(&vol_key(&u), Some(&format!("{v}")));
                 if let Some(e) = &self.vc.engine {
-                    e.set_muted(deaf || st.muted);
-                    e.set_deafened(deaf);
+                    e.set_peer_volume(*u.as_bytes(), v);
                 }
             }
             VMsg::Tick => {
+                // captura de tela do cartão de volume
+                if !self.vc.shot_vol
+                    && std::env::var("CARILLON_START_VIEW").as_deref() == Ok("voice-vol")
+                    && let Some(room) = n.voice_state().room
+                    && let Some(p) = n.voice_participants(&room).into_iter().find(|p| !p.me && !p.muted)
+                {
+                    self.vc.shot_vol = true;
+                    self.vc.vol_open = Some(p.user);
+                    let _ = n.set_setting(&vol_key(&p.user), Some("0.6"));
+                    self.apply_volumes();
+                }
                 if let Some(e) = &self.vc.engine {
                     self.vc.levels = e.levels();
                     if let Some(err) = self.vc.levels.error.take() {
@@ -237,6 +286,7 @@ impl App {
         let Some(n) = self.node.clone() else { return Task::none() };
         match e {
             Event::Voice => {
+                self.apply_volumes();
                 let before: Vec<EndpointId> = self.vc.ringing.iter().map(|(u, _)| *u).collect();
                 self.vc.ringing = n.voice_ringing();
                 for (u, _) in &self.vc.ringing {
@@ -274,6 +324,68 @@ impl App {
             _ => {}
         }
         Task::none()
+    }
+
+    /// Volume que escolhi para a pessoa (1.0 = normal).
+    pub(crate) fn peer_volume(&self, u: &EndpointId) -> f32 {
+        self.node.as_ref().and_then(|n| n.setting(&vol_key(u))).and_then(|s| s.parse().ok()).unwrap_or(1.0)
+    }
+
+    /// Passa os volumes salvos de quem está na minha sala para o motor.
+    fn apply_volumes(&self) {
+        let (Some(n), Some(e)) = (&self.node, &self.vc.engine) else { return };
+        let Some(room) = n.voice_state().room else { return };
+        for p in n.voice_participants(&room) {
+            if !p.me {
+                e.set_peer_volume(*p.user.as_bytes(), self.peer_volume(&p.user));
+            }
+        }
+    }
+
+    /// Cartão "volume de fulano" (abre ao clicar em alguém na chamada).
+    pub(crate) fn volume_card(&self) -> Option<Element<'_, Msg>> {
+        let u = self.vc.vol_open?;
+        let nick = self.nick_of(&u);
+        let pct = (self.peer_volume(&u) * 100.0).round();
+        let card = container(
+            column![
+                row![
+                    self.talk_avatar(&u, &nick, 44.0),
+                    column![text(nick.clone()).size(16).font(SEMIBOLD), text("Volume da voz (só para você)").size(12).color(MUTED)].spacing(2),
+                    space::horizontal(),
+                    button(icon(&ICONS.x, 16.0, MUTED)).padding(6).style(btn_ghost).on_press(Msg::V(VMsg::OpenVol(None))),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    icon(if pct == 0.0 { &ICONS.volume_x } else { &ICONS.volume }, 18.0, if pct == 0.0 { BAD } else { MUTED }),
+                    slider(0.0f32..=200.0, pct, move |v| Msg::V(VMsg::SetVol(u, v))).step(5.0f32).width(Length::Fill),
+                    text(format!("{pct:.0}%")).size(14).font(MEDIUM).width(48).align_x(iced::alignment::Horizontal::Right),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    button(text(if pct == 0.0 { "Silenciada para você" } else { "Silenciar para mim" }).size(13).font(MEDIUM))
+                        .padding([7, 12])
+                        .style(btn_secondary)
+                        .on_press(Msg::V(VMsg::SetVol(u, 0.0))),
+                    button(text("Normal (100%)").size(13).font(MEDIUM)).padding([7, 12]).style(btn_secondary).on_press(Msg::V(VMsg::SetVol(u, 100.0))),
+                ]
+                .spacing(8),
+            ]
+            .spacing(16),
+        )
+        .padding(18)
+        .width(380)
+        .style(modal_card);
+        Some(
+            iced::widget::mouse_area(container(iced::widget::opaque(card)).center(Length::Fill).style(|_| container::Style {
+                background: Some(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.45).into()),
+                ..Default::default()
+            }))
+            .on_press(Msg::V(VMsg::OpenVol(None)))
+            .into(),
+        )
     }
 
     // ------------------------------------------------------------ view
@@ -322,12 +434,21 @@ impl App {
             ]
             .spacing(8)
             .align_y(Alignment::Center);
+            if !p.me && self.peer_volume(&p.user) != 1.0 {
+                let v = self.peer_volume(&p.user);
+                let e: Element<_> = if v == 0.0 { icon(&ICONS.volume_x, 13.0, BAD).into() } else { text(format!("{:.0}%", v * 100.0)).size(11).color(FAINT).into() };
+                r = r.push(e);
+            }
             if p.deaf {
                 r = r.push(icon(&ICONS.headphone_off, 13.0, BAD));
             } else if p.muted {
                 r = r.push(icon(&ICONS.mic_off, 13.0, BAD));
             }
-            col = col.push(r);
+            let mut b = button(r).padding([2, 4]).width(Length::Fill).style(btn_ghost);
+            if !p.me {
+                b = b.on_press(Msg::V(VMsg::OpenVol(Some(p.user))));
+            }
+            col = col.push(tooltip(b, container(text(if p.me { "Você" } else { "Clique para ajustar o volume" }).size(12)).padding([5, 9]).style(toast), tooltip::Position::Right));
         }
         col.into()
     }
@@ -386,8 +507,8 @@ impl App {
 
     /// Botões de mudo/surdo do painel do usuário.
     pub(crate) fn mute_buttons(&self) -> Element<'_, Msg> {
-        let st = self.node.as_ref().map(|n| n.voice_state()).unwrap_or_default();
-        let muted = st.muted || st.deaf;
+        let st = self.vc.mute;
+        let muted = st.silent();
         row![
             tooltip(
                 button(icon(if muted { &ICONS.mic_off } else { &ICONS.mic }, 17.0, if muted { BAD } else { MUTED }))
@@ -469,10 +590,28 @@ impl App {
             let nick = self.nick_of(&u);
             let here = people.iter().any(|p| p.user == u);
             let a = self.talk_avatar(&u, &nick, 64.0);
-            avs = avs.push(column![a, text(nick).size(13).color(if here { TEXT } else { FAINT })].spacing(6).align_x(Alignment::Center));
+            let mut label = row![text(nick).size(13).color(if here { TEXT } else { FAINT })].spacing(5).align_y(Alignment::Center);
+            if u != me && here {
+                let v = self.peer_volume(&u);
+                if v != 1.0 {
+                    label = label.push(text(format!("{:.0}%", v * 100.0)).size(11).color(FAINT));
+                }
+            }
+            let cell = column![a, label].spacing(6).align_x(Alignment::Center);
+            avs = avs.push(if u != me && here {
+                let b: Element<_> = tooltip(
+                    button(cell).padding(4).style(btn_ghost).on_press(Msg::V(VMsg::OpenVol(Some(u)))),
+                    container(text("Ajustar volume").size(12)).padding([5, 9]).style(toast),
+                    tooltip::Position::Bottom,
+                )
+                .into();
+                b
+            } else {
+                container(cell).padding(4).into()
+            });
         }
         let status = if self.vc.ring_out.is_some() { "Chamando…".to_string() } else { format!("Em chamada · {}", self.elapsed()) };
-        let st = n.voice_state();
+        let st = self.vc.mute;
         let round = |ic: &iced::widget::svg::Handle, color: iced::Color, m: VMsg, danger: bool| {
             button(container(icon(ic, 20.0, color)).center(44))
                 .padding(0)
@@ -512,4 +651,28 @@ pub(crate) fn meter<'a>(level: u16, on: bool, h: f32) -> Element<'a, Msg> {
     ]
     .width(Length::Fill)
     .into()
+}
+
+fn vol_key(u: &EndpointId) -> String {
+    format!("voice.vol.{u}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MuteState;
+
+    #[test]
+    fn ensurdecer_e_voltar_devolve_o_microfone() {
+        let m = MuteState::default();
+        let d = m.toggle_deaf();
+        assert!(d.deaf && d.muted && d.silent());
+        let back = d.toggle_deaf();
+        assert!(!back.deaf && !back.muted && !back.silent(), "o bug do Luis: voltava mudo");
+        // estava mudo antes: continua mudo
+        let m = MuteState::default().toggle_mute().toggle_deaf().toggle_deaf();
+        assert!(m.muted && !m.deaf);
+        // clicar no microfone ensurdecido tira os dois
+        let m = MuteState::default().toggle_mute().toggle_deaf().toggle_mute();
+        assert!(!m.muted && !m.deaf);
+    }
 }

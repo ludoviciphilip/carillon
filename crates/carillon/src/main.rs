@@ -586,7 +586,7 @@ impl App {
                     ]);
                 }
                 if let Ok(v) = std::env::var("CARILLON_START_VIEW")
-                    && v == "voice"
+                    && (v == "voice" || v == "voice-vol")
                     && let Some(s) = self.guilds.first().cloned()
                     && let Some(c) = s.channels.iter().find(|c| c.voice)
                 {
@@ -1348,6 +1348,9 @@ impl App {
             layers = layers.push(self.modal_view(m));
         }
         if let Some(c) = self.incoming_call() {
+            layers = layers.push(c);
+        }
+        if let Some(c) = self.volume_card() {
             layers = layers.push(c);
         }
         if !self.toasts.is_empty() {

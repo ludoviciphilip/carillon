@@ -213,11 +213,11 @@ impl Peer {
         };
         self.next = Some(next + 1);
         if ok {
+            let l = rms_db(out);
+            self.level = if l > -45.0 { 1.0 } else { self.level * 0.8 };
             for s in out.iter_mut() {
                 *s *= self.volume;
             }
-            let l = rms_db(out);
-            self.level = if l > -45.0 { 1.0 } else { self.level * 0.8 };
         }
         ok
     }
@@ -226,6 +226,8 @@ impl Peer {
 /// Pacotes de todo mundo → um quadro mixado.
 pub struct Mixer {
     peers: HashMap<PeerKey, Peer>,
+    /// Volume escolhido para cada pessoa (sobrevive a ela sair e voltar).
+    vols: HashMap<PeerKey, f32>,
     scratch: Vec<f32>,
 }
 
@@ -237,7 +239,7 @@ impl Default for Mixer {
 
 impl Mixer {
     pub fn new() -> Self {
-        Mixer { peers: HashMap::new(), scratch: vec![0.0; FRAME] }
+        Mixer { peers: HashMap::new(), vols: HashMap::new(), scratch: vec![0.0; FRAME] }
     }
 
     pub fn push(&mut self, peer: PeerKey, packet: &[u8]) {
@@ -245,11 +247,23 @@ impl Mixer {
             return;
         }
         let seq = u16::from_be_bytes([packet[1], packet[2]]);
-        self.peers.entry(peer).or_insert_with(Peer::new).push(seq, &packet[3..]);
+        let vol = self.vols.get(&peer).copied().unwrap_or(1.0);
+        self.peers
+            .entry(peer)
+            .or_insert_with(|| {
+                let mut p = Peer::new();
+                p.volume = vol;
+                p
+            })
+            .push(seq, &packet[3..]);
     }
 
     pub fn set_volume(&mut self, peer: PeerKey, v: f32) {
-        self.peers.entry(peer).or_insert_with(Peer::new).volume = v.clamp(0.0, 3.0);
+        let v = v.clamp(0.0, 3.0);
+        self.vols.insert(peer, v);
+        if let Some(p) = self.peers.get_mut(&peer) {
+            p.volume = v;
+        }
     }
 
     pub fn remove(&mut self, peer: &PeerKey) {
@@ -429,5 +443,32 @@ mod tests {
         let expected = 44_100.0 * 48_000.0 / 44_100.0;
         assert!((out.len() as f64 - expected).abs() < 3.0, "{}", out.len());
         assert!(out.iter().all(|s| (s - 0.5).abs() < 1e-6 || out.len() > 0));
+    }
+
+    #[test]
+    fn volume_por_pessoa() {
+        let mut enc = Capture::new(CaptureOpts { noise_suppression: false, ..Default::default() });
+        let mut pk = Vec::new();
+        enc.feed(&voice_like(FRAME * 30, 0), false, |p| pk.push(p));
+        let run = |vol: Option<f32>| {
+            let mut m = Mixer::new();
+            if let Some(v) = vol {
+                m.set_volume([1; 32], v); // antes de a pessoa aparecer
+            }
+            let mut out = vec![0f32; FRAME];
+            let mut e = 0f32;
+            for p in &pk {
+                m.push([1; 32], p);
+                m.mix(&mut out);
+                e += out.iter().map(|s| s * s).sum::<f32>();
+            }
+            (e, m.speaking().len())
+        };
+        let (full, _) = run(None);
+        let (half, _) = run(Some(0.5));
+        let (zero, speaking) = run(Some(0.0));
+        assert!(full > 1.0 && half < full * 0.4 && half > full * 0.1, "{full} {half}");
+        assert!(zero < 1e-6, "volume 0 cala");
+        assert_eq!(speaking, 1, "mas o anel de quem fala continua");
     }
 }

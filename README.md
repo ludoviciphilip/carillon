@@ -87,7 +87,8 @@ Os "servidores" do Discord, sem servidor nenhum:
   com FEC embutido (recupera um pacote perdido) e PLC.
 - **Supressão de ruído** RNNoise ([`nnnoiseless`](https://crates.io/crates/nnnoiseless)) e
   porta de ruído: só transmite quando você fala (economiza banda e não manda chiado).
-- Buffer de jitter por pessoa (junta 60 ms antes de tocar, teto de 200 ms), mixagem com volume por pessoa,
+- Buffer de jitter por pessoa (junta 60 ms antes de tocar, teto de 200 ms), mixagem com volume por pessoa
+  (clique em alguém na chamada: 0–200%, salvo localmente),
   mudo/surdo visíveis para todos.
 - Transporte: **datagramas QUIC** na mesma conexão do iroh (já cifrada, já com hole
   punching). Nada de retransmissão: voz atrasada não serve. Cada pacote carrega o ID da
