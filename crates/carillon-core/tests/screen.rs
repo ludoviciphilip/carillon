@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use carillon_core::{Config, Event, FriendState, Node, Room, ScreenInfo, new_phrase};
+use carillon_core::{Config, Event, FriendState, MediaKind, Node, Room, ScreenInfo, new_phrase};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 fn cfg(dir: &tempfile::TempDir, name: &str) -> Config {
@@ -152,4 +152,91 @@ async fn canal_de_guilda_respeita_quem_esta_na_sala() {
     // Bruno sai da sala: deixa de ser plateia
     b.voice_leave();
     until("plateia vazia", || a.screen_watchers().is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cameras_e_som_da_tela() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, _arx) = node(&dir, "Ana").await;
+    let (b, mut brx) = node(&dir, "Bruno").await;
+    let (c, mut crx) = node(&dir, "Carla").await;
+    let (ua, ub, uc) = (a.user_id().unwrap(), b.user_id().unwrap(), c.user_id().unwrap());
+    let g = a.create_guild("Taverna").unwrap();
+    let code = a.create_invite(&g, None).unwrap();
+    for (n, rx) in [(&b, &mut brx), (&c, &mut crx)] {
+        n.join_guild(&code).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(Event::Joined(r)) = rx.recv().await {
+                    r.unwrap();
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    until("conectados", || a.is_online(&ub) && a.is_online(&uc) && b.is_online(&uc)).await;
+    let vc = a.guild(&g).unwrap().channels.iter().find(|c| c.voice).unwrap().id;
+    let room = Room::Channel(g, vc);
+    for n in [&a, &b, &c] {
+        n.voice_join(room).unwrap();
+    }
+    until("todos na sala", || [&a, &b, &c].iter().all(|n| n.voice_participants(&room).len() == 3)).await;
+
+    // Ana e Bruno ligam a câmera; Ana também compartilha a tela
+    a.media_start(MediaKind::Camera, INFO).unwrap();
+    b.media_start(MediaKind::Camera, INFO).unwrap();
+    a.screen_start(INFO).unwrap();
+    until("Carla vê duas câmeras e uma tela", || {
+        c.media_live(MediaKind::Camera, &room).len() == 2 && c.screen_live(&room).len() == 1
+    })
+    .await;
+    // Carla assiste as duas câmeras ao mesmo tempo
+    let cams: Arc<Mutex<Vec<(carillon_core::EndpointId, Vec<u8>)>>> = Default::default();
+    let c2 = cams.clone();
+    c.set_media_sink(MediaKind::Camera, Some(Arc::new(move |u, d| c2.lock().unwrap().push((u, d)))));
+    c.media_watch(MediaKind::Camera, ua, true).unwrap();
+    c.media_watch(MediaKind::Camera, ub, true).unwrap();
+    until("Ana e Bruno com plateia", || {
+        a.media_watchers(MediaKind::Camera) == vec![uc] && b.media_watchers(MediaKind::Camera) == vec![uc]
+    })
+    .await;
+    assert!(a.screen_watchers().is_empty(), "câmera e tela têm plateias separadas");
+    a.media_send(MediaKind::Camera, 1, true, b"camA".to_vec());
+    b.media_send(MediaKind::Camera, 1, true, b"camB".to_vec());
+    a.screen_send(1, true, b"telaA".to_vec());
+    until("chegaram as duas câmeras", || cams.lock().unwrap().len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let got = cams.lock().unwrap().clone();
+    assert!(got.contains(&(ua, b"camA".to_vec())) && got.contains(&(ub, b"camB".to_vec())));
+    assert_eq!(got.len(), 2, "o quadro da tela não vai para a câmera");
+
+    // som da tela: só para quem assiste a tela
+    let audio: Arc<Mutex<Vec<Vec<u8>>>> = Default::default();
+    let au = audio.clone();
+    c.set_screen_audio_sink(Some(Arc::new(move |_, d| au.lock().unwrap().push(d))));
+    let bau: Arc<Mutex<Vec<Vec<u8>>>> = Default::default();
+    let bau2 = bau.clone();
+    b.set_screen_audio_sink(Some(Arc::new(move |_, d| bau2.lock().unwrap().push(d))));
+    a.screen_audio_send(b"som-antes");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(audio.lock().unwrap().is_empty(), "sem assistir, sem som");
+    c.screen_watch(Some(ua)).unwrap();
+    until("Carla assiste a tela", || a.screen_watchers() == vec![uc]).await;
+    for _ in 0..5 {
+        a.screen_audio_send(b"som");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    until("som chegou", || !audio.lock().unwrap().is_empty()).await;
+    assert!(bau.lock().unwrap().is_empty(), "Bruno não assiste: não recebe o som");
+
+    // Bruno desliga a câmera: some para a Carla
+    b.media_stop(MediaKind::Camera);
+    until("só a câmera da Ana", || c.media_live(MediaKind::Camera, &room).len() == 1).await;
+    assert_eq!(c.media_watching(MediaKind::Camera), vec![ua]);
+    // Carla sai: tudo limpa
+    c.voice_leave();
+    until("Ana sem plateia", || a.media_watchers(MediaKind::Camera).is_empty() && a.screen_watchers().is_empty()).await;
+    assert!(c.media_watching(MediaKind::Camera).is_empty());
 }

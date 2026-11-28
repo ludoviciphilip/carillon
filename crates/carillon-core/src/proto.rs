@@ -91,6 +91,10 @@ pub enum Wire {
     ScreenWatch { room: crate::node::Room, on: bool },
     /// Perdi quadros: mande um quadro-chave.
     ScreenKey,
+    // ----- câmera -----
+    CameraLive { room: crate::node::Room, info: Option<crate::node::ScreenInfo> },
+    CameraWatch { room: crate::node::Room, on: bool },
+    CameraKey,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

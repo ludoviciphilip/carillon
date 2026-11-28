@@ -172,6 +172,8 @@ impl App {
     /// Sai da sala (se estiver) sem tocar som.
     pub(crate) fn voice_hangup(&mut self) {
         self.stop_sharing();
+        self.stop_cameras();
+        self.sc.show_room = false;
         if let Some(n) = &self.node {
             let _ = n.screen_watch(None);
             n.voice_leave();
@@ -197,6 +199,7 @@ impl App {
             }
             VMsg::Join(room) | VMsg::Accept(room) => {
                 if n.voice_state().room == Some(room) {
+                    self.sc.show_room = matches!(room, Room::Channel(..));
                     return Task::none();
                 }
                 if n.voice_state().room.is_some() {
@@ -213,6 +216,7 @@ impl App {
                 }
                 self.vc.since = Some(Instant::now());
                 self.vc.dm_connected = false;
+                self.sc.show_room = matches!(room, Room::Channel(..)) && std::env::var("CARILLON_START_VIEW").is_err();
                 let answering = n.voice_participants(&room).len() > 1;
                 self.vc.ring_out = (matches!(room, Room::Dm(..)) && !answering).then(Instant::now);
                 self.vc.ringing.retain(|(_, r)| *r != room);
@@ -270,12 +274,25 @@ impl App {
                         "screen-share" => {
                             self.vc.shot_screen = true;
                             self.sc.quality = 1;
+                            self.sc.share_audio = std::env::var("CARILLON_SHARE_AUDIO").is_ok();
                             return self.update_screen(crate::screen_ui::SMsg::Start);
                         }
                         _ => {
                             self.vc.shot_screen = true;
                             return self.update_screen(crate::screen_ui::SMsg::Open);
                         }
+                    }
+                }
+                // capturas da câmera: abre a sala e liga a minha (fonte de teste)
+                if !self.vc.shot_screen
+                    && let Ok(view) = std::env::var("CARILLON_START_VIEW")
+                    && view.starts_with("camera")
+                    && matches!(n.voice_state().room, Some(Room::Channel(..)))
+                {
+                    self.vc.shot_screen = true;
+                    self.sc.show_room = true;
+                    if view == "camera" {
+                        return self.update_screen(crate::screen_ui::SMsg::Camera);
                     }
                 }
                 // captura de tela do cartão de volume
@@ -519,26 +536,52 @@ impl App {
         let (a, b) = self.room_label(&room);
         let (title, color) = if self.vc.ring_out.is_some() { ("Chamando…".to_string(), ACCENT) } else { (format!("Voz conectada · {}", self.elapsed()), GOOD) };
         let mic = (self.vc.levels.mic * 100.0) as u16;
+        let cam = self.sc.camera.is_some();
+        let sharing = self.sc.sharer.is_some();
+        let wide = |ic: &'static iced::widget::svg::Handle, label: &'static str, on: bool, m: Msg| -> Element<'static, Msg> {
+            button(
+                row![icon(ic, 16.0, if on { GOOD } else { TEXT }), text(label).size(12).font(MEDIUM).color(if on { GOOD } else { TEXT })]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([6, 8])
+            .style(btn_secondary)
+            .on_press(m)
+            .into()
+        };
         Some(
             container(
-                row![
-                    icon(&ICONS.signal, 18.0, color),
-                    column![
-                        text(title).size(13).font(SEMIBOLD).color(color),
-                        text(format!("{a} / {b}")).size(12).color(MUTED).wrapping(text::Wrapping::None),
-                        meter(mic, self.vc.levels.me_speaking, 3.0)
+                column![
+                    row![
+                        icon(&ICONS.signal, 18.0, color),
+                        column![
+                            text(title).size(13).font(SEMIBOLD).color(color).wrapping(text::Wrapping::None),
+                            text(format!("{a} / {b}")).size(12).color(MUTED).wrapping(text::Wrapping::None),
+                            meter(mic, self.vc.levels.me_speaking, 3.0)
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        tooltip(
+                            button(icon(&ICONS.phone_off, 17.0, BAD)).padding(7).style(btn_ghost).on_press(Msg::V(VMsg::Leave)),
+                            container(text("Desconectar").size(12)).padding([5, 9]).style(toast),
+                            tooltip::Position::Top,
+                        ),
                     ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                    self.share_button(),
-                    tooltip(
-                        button(icon(&ICONS.phone_off, 17.0, BAD)).padding(7).style(btn_ghost).on_press(Msg::V(VMsg::Leave)),
-                        container(text("Desconectar").size(12)).padding([5, 9]).style(toast),
-                        tooltip::Position::Top,
-                    ),
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    row![
+                        wide(if cam { &ICONS.video } else { &ICONS.video_off }, "Câmera", cam, Msg::S(crate::screen_ui::SMsg::Camera)),
+                        wide(
+                            if sharing { &ICONS.screen_off } else { &ICONS.screen_share },
+                            if sharing { "Parar" } else { "Tela" },
+                            sharing,
+                            Msg::S(if sharing { crate::screen_ui::SMsg::Stop } else { crate::screen_ui::SMsg::Open })
+                        ),
+                    ]
+                    .spacing(8),
                 ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+                .spacing(8),
             )
             .padding([8, 12])
             .style(bg(USER_PANEL))
@@ -626,8 +669,13 @@ impl App {
             return None;
         }
         let people = n.voice_participants(&room);
+        let cams = !n.media_live(carillon_core::MediaKind::Camera, &room).is_empty();
         let mut avs = row![].spacing(18).align_y(Alignment::Center);
         for u in [me, *friend] {
+            if cams {
+                avs = avs.push(self.person_tile(u, 300.0, 169.0));
+                continue;
+            }
             let nick = self.nick_of(&u);
             let here = people.iter().any(|p| p.user == u);
             let a = self.talk_avatar(&u, &nick, 64.0);
@@ -680,6 +728,13 @@ impl App {
                     row![
                         round(if st.muted || st.deaf { &ICONS.mic_off } else { &ICONS.mic }, if st.muted || st.deaf { BAD } else { TEXT }, VMsg::Mute, false),
                         round(if st.deaf { &ICONS.headphone_off } else { &ICONS.headphones }, if st.deaf { BAD } else { TEXT }, VMsg::Deaf, false),
+                        {
+                            let cam = self.sc.camera.is_some();
+                            button(container(icon(if cam { &ICONS.video } else { &ICONS.video_off }, 20.0, if cam { GOOD } else { TEXT })).center(44))
+                                .padding(0)
+                                .style(btn_secondary)
+                                .on_press(Msg::S(crate::screen_ui::SMsg::Camera))
+                        },
                         share_btn,
                         round(&ICONS.phone_off, TEXT, VMsg::Leave, true),
                     ]

@@ -148,6 +148,26 @@ Os "servidores" do Discord, sem servidor nenhum:
 - Permissão: transmitir num canal de guilda exige "Falar e transmitir".
 - No Linux o app usa a `libpipewire` do sistema (presente em qualquer desktop atual).
 
+## Câmera e som da tela (fase 5)
+
+![](docs/camera.png)
+
+- **Câmera**: botão no painel de voz ou na barra da sala. V4L2 no Linux, Media Foundation no
+  Windows (via [nokhwa](https://github.com/l1npengtul/nokhwa)); MJPEG/YUYV/NV12 viram RGBA e
+  seguem o mesmo caminho da tela, em 720p30 com H.264 no modo "câmera" (~1,2 Mbps). A câmera
+  usada fica em Configurações › Voz e áudio.
+- Câmeras são leves, então quem está na sala **vê todas automaticamente**: a sala de voz da
+  guilda vira uma grade com a câmera (ou o avatar) de cada um, o anel verde de quem fala e as
+  telas ao vivo. Na chamada direta, a faixa da chamada mostra as câmeras no lugar dos avatares.
+- **Som da tela**: ao compartilhar, a caixa "Compartilhar o som do computador" manda junto o
+  som de jogos, vídeos e música, **sem o som do próprio Carillon** (ninguém ouve a própria voz
+  de volta). No Linux, cada aplicativo que toca som é capturado pelo PipeWire (os que começam
+  depois entram sozinhos); no Windows, captura de loopback excluindo o processo (Windows 10
+  2004+). Vai em Opus 64 kbps no modo música, por datagramas, só para quem assiste, e tem
+  volume próprio no palco.
+- Câmera e tela são transmissões separadas (dá para ter as duas ao mesmo tempo) e versões
+  antigas simplesmente ignoram a câmera.
+
 ## Atualização automática
 
 Ao abrir (e a cada 6 h) o app baixa `releases/latest/download/latest.json` e

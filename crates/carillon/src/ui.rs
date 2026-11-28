@@ -40,6 +40,7 @@ icons! {
     phone => "phone", phone_off => "phone-off", phone_in => "phone-incoming", signal => "signal",
     volume_x => "volume-x", screen_share => "screen-share", screen_off => "screen-share-off",
     maximize => "maximize-2", minimize => "minimize-2", monitor => "monitor", eye => "eye",
+    video => "video", video_off => "video-off", volume_low => "volume-1",
 }
 
 pub fn icon<'a>(h: &svg::Handle, size: f32, color: Color) -> Svg<'a> {

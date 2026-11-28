@@ -27,11 +27,20 @@ pub struct CaptureOpts {
     /// Nível mínimo (dBFS) para transmitir quando a supressão está desligada.
     pub gate_db: f32,
     pub bitrate: u32,
+    /// Música/jogo/vídeo (som da tela) em vez de voz.
+    pub music: bool,
 }
 
 impl Default for CaptureOpts {
     fn default() -> Self {
-        CaptureOpts { noise_suppression: true, gain: 1.0, gate_db: -50.0, bitrate: 32_000 }
+        CaptureOpts { noise_suppression: true, gain: 1.0, gate_db: -50.0, bitrate: 32_000, music: false }
+    }
+}
+
+impl CaptureOpts {
+    /// Som da tela: sem supressão de ruído, 64 kbps, só corta silêncio de verdade.
+    pub fn screen_audio() -> Self {
+        CaptureOpts { noise_suppression: false, gain: 1.0, gate_db: -65.0, bitrate: 64_000, music: true }
     }
 }
 
@@ -58,11 +67,12 @@ pub struct Capture {
 
 impl Capture {
     pub fn new(opts: CaptureOpts) -> Self {
-        let mut enc = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip).expect("opus");
+        let app = if opts.music { Application::Audio } else { Application::Voip };
+        let mut enc = OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, app).expect("opus");
         enc.set_bitrate(Bitrate::BitsPerSecond(NonZeroU32::new(opts.bitrate).unwrap()));
         enc.set_inband_fec(InbandFec::On);
         let _ = enc.set_packet_loss_perc(10);
-        enc.set_signal(Signal::Voice);
+        enc.set_signal(if opts.music { Signal::Music } else { Signal::Voice });
         let _ = enc.set_complexity(8);
         Capture {
             enc,
@@ -110,7 +120,7 @@ impl Capture {
                 }
                 self.speaking = self.hangover > 0 && !muted;
                 if self.speaking {
-                    let mut buf = vec![0u8; 400];
+                    let mut buf = vec![0u8; 1500];
                     if let Ok(n) = self.enc.encode(&f, FRAME, &mut buf) {
                         let mut p = Vec::with_capacity(n + 3);
                         p.push(VERSION);

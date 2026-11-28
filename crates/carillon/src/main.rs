@@ -107,6 +107,8 @@ struct Draft {
     error: Option<String>,
     voice_in: String,
     voice_out: String,
+    camera: String,
+    cams: Vec<String>,
     close_action: String,
     autostart: bool,
     noise: bool,
@@ -197,6 +199,7 @@ enum Msg {
     V(voice_ui::VMsg),
     S(screen_ui::SMsg),
     DraftVoiceIn(String),
+    DraftCamera(String),
     DraftVoiceOut(String),
     DraftNoise(bool),
 }
@@ -546,6 +549,7 @@ impl App {
     }
 
     fn open_view(&mut self, v: View) -> Task<Msg> {
+        self.sc.show_room = false;
         if self.view != Some(v) {
             // Anexos não "vazam" para outra conversa.
             for a in self.attachments.drain(..) {
@@ -629,6 +633,8 @@ impl App {
             noise: self.node.as_ref().is_none_or(|n| n.flag("voice.noise", true)),
             ins: std::iter::once(DEFAULT_DEV.to_string()).chain(carillon_voice::input_devices()).collect(),
             outs: std::iter::once(DEFAULT_DEV.to_string()).chain(carillon_voice::output_devices()).collect(),
+            camera: self.node.as_ref().and_then(|n| n.setting("camera.dev")).filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_DEV.into()),
+            cams: std::iter::once(DEFAULT_DEV.to_string()).chain(carillon_screen::camera::cameras()).collect(),
             sec: None,
             pw1: String::new(),
             pw2: String::new(),
@@ -690,7 +696,7 @@ impl App {
                     ]);
                 }
                 if let Ok(v) = std::env::var("CARILLON_START_VIEW")
-                    && (v == "voice" || v == "voice-vol" || v.starts_with("screen"))
+                    && (v == "voice" || v == "voice-vol" || v.starts_with("screen") || v.starts_with("camera"))
                     && let Some(s) = self.guilds.first().cloned()
                     && let Some(c) = s.channels.iter().find(|c| c.voice)
                 {
@@ -828,6 +834,12 @@ impl App {
                 Task::none()
             }
             Msg::S(m) => self.update_screen(m),
+            Msg::DraftCamera(v) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.camera = v;
+                }
+                Task::none()
+            }
             Msg::DraftVoiceIn(v) => {
                 if let Some(Modal::Settings(d)) = &mut self.modal {
                     d.voice_in = v;
@@ -1359,6 +1371,7 @@ impl App {
                 let dev = |s: &str| (s != DEFAULT_DEV).then(|| s.to_string());
                 let _ = n.set_setting("voice.in", dev(&d.voice_in).as_deref());
                 let _ = n.set_setting("voice.out", dev(&d.voice_out).as_deref());
+                let _ = n.set_setting("camera.dev", dev(&d.camera).as_deref());
                 let _ = n.set_flag("voice.noise", d.noise);
                 if let Some(e) = &self.vc.engine {
                     e.set_capture(carillon_voice::CaptureOpts { noise_suppression: d.noise, ..Default::default() });
@@ -1769,6 +1782,13 @@ impl App {
     fn main(&self) -> Element<'_, Msg> {
         if let Some(st) = self.stage() {
             return container(st).width(Length::Fill).height(Length::Fill).style(bg(MAIN)).into();
+        }
+        if self.sc.show_room
+            && let Some(n) = &self.node
+            && let Some(carillon_core::Room::Channel(g, c)) = n.voice_state().room
+        {
+            let name = self.state(&g).and_then(|s| s.channels.iter().find(|x| x.id == c).map(|x| x.name.clone())).unwrap_or_default();
+            return container(self.voice_room_view(g, c, name)).width(Length::Fill).height(Length::Fill).style(bg(MAIN)).into();
         }
         let content = match self.view {
             Some(View::Dm(p)) => match self.friend(&p) {
@@ -2648,6 +2668,20 @@ impl App {
                 .width(Length::Fill),
             ]
             .spacing(12),
+            row![
+                column![
+                    text("Câmera").size(13).font(MEDIUM),
+                    iced::widget::pick_list(d.cams.clone(), Some(d.camera.clone()), Msg::DraftCamera).text_size(13).padding([7, 10]),
+                ]
+                .spacing(5)
+                .width(Length::Fill),
+                text(if d.cams.len() > 1 { "A câmera só liga quando você clica no botão de câmera numa chamada." } else { "Nenhuma câmera encontrada neste computador." })
+                    .size(12)
+                    .color(FAINT)
+                    .width(Length::Fill),
+            ]
+            .spacing(12)
+            .align_y(Alignment::End),
             row![
                 column![
                     text("Supressão de ruído").size(15).font(SEMIBOLD),

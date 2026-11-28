@@ -27,6 +27,8 @@ use openh264::{
 };
 use parking_lot::{Condvar, Mutex};
 
+pub mod audio;
+pub mod camera;
 pub mod convert;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -52,12 +54,22 @@ pub struct RawFrame<'a> {
 
 pub type FrameFn = Box<dyn FnMut(RawFrame<'_>) + Send>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Pergunta ao sistema (tela ou janela).
     System,
+    /// Webcam (None = a primeira).
+    Camera(Option<String>),
     /// Padrão de teste animado.
     TestPattern { width: u32, height: u32 },
+    /// "Câmera" de teste: rosto sintético que se mexe.
+    TestCamera,
+}
+
+impl Source {
+    pub fn is_camera(&self) -> bool {
+        matches!(self, Source::Camera(_) | Source::TestCamera)
+    }
 }
 
 /// Captura em andamento.
@@ -91,8 +103,10 @@ pub fn capture(source: Source, max_fps: u32, on_frame: FrameFn) -> Result<Captur
     let stop = Arc::new(AtomicBool::new(false));
     let ended = Arc::new(AtomicBool::new(false));
     match source {
-        Source::TestPattern { width, height } => test_pattern(width as usize, height as usize, on_frame, stop.clone(), ended.clone()),
+        Source::TestPattern { width, height } => test_pattern(width as usize, height as usize, false, on_frame, stop.clone(), ended.clone()),
+        Source::TestCamera => test_pattern(1280, 720, true, on_frame, stop.clone(), ended.clone()),
         Source::System => system(max_fps.max(1), on_frame, stop.clone(), ended.clone())?,
+        Source::Camera(name) => camera::capture(name, 1280, 720, max_fps.max(1), on_frame, stop.clone(), ended.clone())?,
     }
     Ok(Capture { stop, ended })
 }
@@ -113,7 +127,10 @@ fn system(_: u32, _: FrameFn, _: Arc<AtomicBool>, _: Arc<AtomicBool>) -> Result<
 }
 
 /// Tela de teste: degradê que anda, blocos de "texto" e um quadrado que quica, a 30 fps.
-fn test_pattern(w: usize, h: usize, mut f: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) {
+fn test_pattern(w: usize, h: usize, face: bool, mut f: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) {
+    if face {
+        return test_face(w, h, f, stop, ended);
+    }
     thread::spawn(move || {
         let mut buf = vec![0u8; w * h * 4];
         let start = Instant::now();
@@ -165,6 +182,60 @@ fn test_pattern(w: usize, h: usize, mut f: FrameFn, stop: Arc<AtomicBool>, ended
     });
 }
 
+/// Câmera de teste: fundo de "quarto" e um rosto que balança e "fala".
+fn test_face(w: usize, h: usize, mut f: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        let mut buf = vec![0u8; w * h * 4];
+        let start = Instant::now();
+        let mut n = 0u64;
+        while !stop.load(Ordering::Relaxed) {
+            let t = n as f32 / 30.0;
+            let (cx, cy) = (w as f32 / 2.0 + (t * 0.8).sin() * w as f32 * 0.04, h as f32 * 0.52 + (t * 1.3).sin() * h as f32 * 0.02);
+            let r = h as f32 * 0.26;
+            let mouth = 0.15 + 0.35 * ((t * 7.0).sin() * 0.5 + 0.5);
+            for y in 0..h {
+                for x in 0..w {
+                    let (fx, fy) = (x as f32, y as f32);
+                    let (dx, dy) = ((fx - cx) / r, (fy - cy) / (r * 1.2));
+                    let d2 = dx * dx + dy * dy;
+                    // parede degradê + "prateleira"
+                    let (mut rr, mut gg, mut bb) = (70.0 + 40.0 * (fy / h as f32), 60.0 + 20.0 * (fx / w as f32), 85.0);
+                    if fy > h as f32 * 0.3 && fy < h as f32 * 0.33 && fx < w as f32 * 0.3 {
+                        (rr, gg, bb) = (120.0, 80.0, 50.0);
+                    }
+                    // ombros
+                    let sh = ((fx - cx) / (r * 2.2)).powi(2) + ((fy - (cy + r * 2.0)) / (r * 1.1)).powi(2);
+                    if sh < 1.0 {
+                        (rr, gg, bb) = (60.0, 90.0, 150.0);
+                    }
+                    if d2 < 1.0 {
+                        (rr, gg, bb) = (225.0, 180.0, 150.0);
+                        // olhos
+                        for ex in [-0.35f32, 0.35] {
+                            if (dx - ex).powi(2) + (dy + 0.2).powi(2) < 0.012 {
+                                (rr, gg, bb) = (40.0, 30.0, 30.0);
+                            }
+                        }
+                        // boca
+                        if (dx / 0.35).powi(2) + ((dy - 0.45) / (0.12 * mouth * 2.0)).powi(2) < 1.0 {
+                            (rr, gg, bb) = (120.0, 40.0, 50.0);
+                        }
+                    }
+                    let p = &mut buf[(y * w + x) * 4..(y * w + x) * 4 + 4];
+                    p.copy_from_slice(&[bb as u8, gg as u8, rr as u8, 255]);
+                }
+            }
+            f(RawFrame { width: w, height: h, stride: w * 4, order: Order::Bgra, data: &buf });
+            n += 1;
+            let due = start + Duration::from_secs_f64(n as f64 / 30.0);
+            if let Some(d) = due.checked_duration_since(Instant::now()) {
+                thread::sleep(d);
+            }
+        }
+        ended.store(true, Ordering::Relaxed);
+    });
+}
+
 /// Qualidade pedida.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Quality {
@@ -177,8 +248,20 @@ impl Quality {
     pub const PRESETS: [Quality; 4] =
         [Quality { height: 720, fps: 30 }, Quality { height: 1080, fps: 30 }, Quality { height: 1080, fps: 60 }, Quality { height: 1440, fps: 30 }];
 
+    /// Câmera: 720p30 (ou 360p para internet fraca).
+    pub const CAMERA: Quality = Quality { height: 720, fps: 30 };
+
     pub fn label(&self) -> String {
         format!("{}p · {} fps", self.height, self.fps)
+    }
+
+    /// Taxa de bits alvo para a câmera (rosto mexe pouco: bem menos que tela).
+    pub fn camera_bitrate(&self) -> u32 {
+        match self.height {
+            0..=400 => 500_000,
+            401..=720 => 1_200_000,
+            _ => 2_000_000,
+        }
     }
 
     /// Taxa de bits alvo.
@@ -254,6 +337,9 @@ pub struct Sharer {
 impl Sharer {
     /// `out` recebe cada quadro codificado e devolve o retorno da rede.
     pub fn start(source: Source, q: Quality, out: impl FnMut(Encoded) -> Feedback + Send + 'static) -> Result<Sharer> {
+        let cam = source.is_camera();
+        // câmera: prévia fluida (a pessoa se vê), pequena
+        let (thumb_every, thumb_w) = if cam { (Duration::from_millis(66), 320) } else { (Duration::from_millis(500), 360) };
         let sh = Arc::new(Shared {
             slot: Mutex::new(None),
             cv: Condvar::new(),
@@ -278,9 +364,9 @@ impl Sharer {
             let (dw, dh) = convert::fit(f.width, f.height, q.height as usize);
             convert::downscale_rgb(&f, dw, dh, &mut rgb);
             let yuv = YUVBuffer::from_rgb8_source(RgbSliceU8::new(&rgb, (dw, dh)));
-            if last_thumb.elapsed() > Duration::from_millis(500) {
+            if last_thumb.elapsed() > thumb_every {
                 last_thumb = Instant::now();
-                *sh2.thumb.lock() = Some(convert::thumb(&rgb, dw, dh, 360));
+                *sh2.thumb.lock() = Some(convert::thumb(&rgb, dw, dh, thumb_w));
             }
             sh2.size.store(((dw as u32) << 16) | dh as u32, Ordering::Relaxed);
             *sh2.slot.lock() = Some(yuv);
@@ -288,7 +374,7 @@ impl Sharer {
         });
         let cap = capture(source, q.fps, on_frame)?;
         let sh3 = sh.clone();
-        thread::Builder::new().name("carillon-tela".into()).spawn(move || encode_loop(sh3, q, out))?;
+        thread::Builder::new().name("carillon-tela".into()).spawn(move || encode_loop(sh3, q, cam, out))?;
         Ok(Sharer { cap, sh })
     }
 
@@ -321,11 +407,11 @@ impl Drop for Sharer {
     }
 }
 
-fn new_encoder(q: Quality, bitrate: u32) -> Result<Encoder> {
+fn new_encoder(q: Quality, cam: bool, bitrate: u32) -> Result<Encoder> {
     let cfg = EncoderConfig::new()
         .bitrate(BitRate::from_bps(bitrate))
         .max_frame_rate(FrameRate::from_hz(q.fps as f32))
-        .usage_type(UsageType::ScreenContentRealTime)
+        .usage_type(if cam { UsageType::CameraVideoRealTime } else { UsageType::ScreenContentRealTime })
         .rate_control_mode(RateControlMode::Bitrate)
         .complexity(Complexity::Low)
         .num_threads(2)
@@ -335,11 +421,11 @@ fn new_encoder(q: Quality, bitrate: u32) -> Result<Encoder> {
     Ok(Encoder::with_api_config(OpenH264API::from_source(), cfg)?)
 }
 
-fn encode_loop(sh: Arc<Shared>, q: Quality, mut out: impl FnMut(Encoded) -> Feedback) {
+fn encode_loop(sh: Arc<Shared>, q: Quality, cam: bool, mut out: impl FnMut(Encoded) -> Feedback) {
     let target_iv = 1_000_000 / q.fps as u64;
-    let max_bitrate = q.bitrate();
+    let max_bitrate = if cam { q.camera_bitrate() } else { q.bitrate() };
     let mut bitrate = max_bitrate;
-    let mut enc = match new_encoder(q, bitrate) {
+    let mut enc = match new_encoder(q, cam, bitrate) {
         Ok(e) => e,
         Err(e) => {
             tracing::warn!("codificador H.264: {e:#}");
@@ -404,7 +490,7 @@ fn encode_loop(sh: Arc<Shared>, q: Quality, mut out: impl FnMut(Encoded) -> Feed
                 bitrate = (bitrate * 7 / 10).max(600_000);
                 last_change = Instant::now();
                 congest_count = 0;
-                if let Ok(e) = new_encoder(q, bitrate) {
+                if let Ok(e) = new_encoder(q, cam, bitrate) {
                     enc = e;
                 }
             }
@@ -415,7 +501,7 @@ fn encode_loop(sh: Arc<Shared>, q: Quality, mut out: impl FnMut(Encoded) -> Feed
             } else if bitrate < max_bitrate && last_change.elapsed() > Duration::from_secs(6) {
                 bitrate = (bitrate * 5 / 4).min(max_bitrate);
                 last_change = Instant::now();
-                if let Ok(e) = new_encoder(q, bitrate) {
+                if let Ok(e) = new_encoder(q, cam, bitrate) {
                     enc = e;
                 }
             }

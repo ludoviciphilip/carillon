@@ -23,6 +23,8 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 self-replace = "1"
 tracing = "0.1"
+blake3 = "1"
+parking_lot = "0.12"
 dirs = "6"
 
 [build-dependencies]

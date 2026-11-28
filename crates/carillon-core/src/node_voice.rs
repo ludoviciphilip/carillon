@@ -339,6 +339,9 @@ impl Node {
     }
 
     fn voice_datagram(&self, s: &Session, d: &[u8]) {
+        if d.first() == Some(&node_screen::DGRAM_SCREEN_AUDIO) {
+            return self.screen_audio_datagram(s, d);
+        }
         if d.len() < 10 || d[0] != DGRAM_VOICE {
             return;
         }

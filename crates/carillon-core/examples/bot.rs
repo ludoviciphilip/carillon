@@ -15,6 +15,7 @@
 //! (f32 48 kHz mono) ao sair com Ctrl+C/kill.
 //! Tela: `BOT_SCREEN=1` transmite um padrão de teste 1080p depois de entrar na sala;
 //! `BOT_WATCH=1` assiste a primeira transmissão que aparecer e conta os quadros.
+//! Câmera: `BOT_CAMERA=1` liga uma câmera de teste (rosto sintético) ao entrar na sala.
 
 use std::time::Duration;
 
@@ -74,6 +75,20 @@ fn screen_share(n: &Node) -> carillon_screen::Sharer {
     .expect("transmitir")
 }
 
+fn camera_share(n: &Node) -> carillon_screen::Sharer {
+    use carillon_screen::*;
+    let n2 = n.clone();
+    Sharer::start(Source::TestCamera, Quality::CAMERA, move |e| {
+        if n2.media_sharing(carillon_core::MediaKind::Camera).is_none() {
+            let r = n2.media_start(carillon_core::MediaKind::Camera, carillon_core::ScreenInfo { width: e.width, height: e.height, fps: 30 });
+            eprintln!("câmera ligada: {r:?}");
+        }
+        let r = n2.media_send(carillon_core::MediaKind::Camera, e.seq, e.key, e.data);
+        Feedback { want_key: r.want_key, congested: r.congested }
+    })
+    .expect("câmera")
+}
+
 fn guild_say(n: &Node, g: GuildId, lines: String, image: Option<String>) {
     let n = n.clone();
     tokio::spawn(async move {
@@ -131,6 +146,8 @@ async fn main() -> anyhow::Result<()> {
     let want_screen = std::env::var("BOT_SCREEN").is_ok();
     let want_watch = std::env::var("BOT_WATCH").is_ok();
     let mut sharer: Option<carillon_screen::Sharer> = None;
+    let want_camera = std::env::var("BOT_CAMERA").is_ok();
+    let mut camera: Option<carillon_screen::Sharer> = None;
     let mut viewer: Option<std::sync::Arc<carillon_screen::Viewer>> = None;
     if let Ok(path) = std::env::var("BOT_RECORD") {
         // grava o que ouviu de tempos em tempos
@@ -249,6 +266,9 @@ async fn main() -> anyhow::Result<()> {
                     if want_screen && sharer.is_none() {
                         sharer = Some(screen_share(&node));
                     }
+                    if want_camera && camera.is_none() {
+                        camera = Some(camera_share(&node));
+                    }
                 }
             }
             Event::Guild { id } => {
@@ -293,6 +313,9 @@ async fn main() -> anyhow::Result<()> {
                     if want_screen && sharer.is_none() {
                         sharer = Some(screen_share(&node));
                     }
+                    if want_camera && camera.is_none() {
+                        camera = Some(camera_share(&node));
+                    }
                 }
             }
             Event::Screen if want_watch && viewer.is_none() => {
@@ -302,6 +325,14 @@ async fn main() -> anyhow::Result<()> {
                     let v = std::sync::Arc::new(carillon_screen::Viewer::new());
                     let v2 = v.clone();
                     node.set_screen_sink(Some(std::sync::Arc::new(move |_, d: Vec<u8>| v2.push(d))));
+                    if let Some(e) = engine.clone() {
+                        // som da tela entra no mesmo mixer (gravado com BOT_RECORD)
+                        node.set_screen_audio_sink(Some(std::sync::Arc::new(move |u: carillon_core::EndpointId, p: Vec<u8>| {
+                            let mut k = *u.as_bytes();
+                            k[0] ^= 0x5a;
+                            e.push(k, &p);
+                        })));
+                    }
                     eprintln!("assistindo {}: {:?}", l.user.fmt_short(), node.screen_watch(Some(l.user)));
                     let v3 = v.clone();
                     let n3 = node.clone();
@@ -326,6 +357,9 @@ async fn main() -> anyhow::Result<()> {
                     let _ = node.voice_join(carillon_core::Room::dm(&me, &peer));
                     if want_screen && sharer.is_none() {
                         sharer = Some(screen_share(&node));
+                    }
+                    if want_camera && camera.is_none() {
+                        camera = Some(camera_share(&node));
                     }
                 }
             }

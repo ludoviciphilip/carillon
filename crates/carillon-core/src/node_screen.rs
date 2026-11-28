@@ -1,10 +1,14 @@
-//! Compartilhamento de tela no nó: quem está ao vivo em cada sala, quem assiste quem
-//! e o transporte dos quadros H.264.
+//! Vídeo no nó: tela compartilhada e câmera. Quem está transmitindo em cada sala,
+//! quem assiste quem e o transporte dos quadros H.264 (e do som da tela).
 //!
 //! Cada quadro vai num stream QUIC unidirecional próprio (perder um não trava os
 //! outros), só para quem pediu para assistir. Cada quadro diz de qual depende
 //! (`prev`); quem recebe entrega na ordem certa e, se faltar um, pede um quadro-chave.
+//! O som da tela vai em datagramas (como a voz), também só para quem assiste.
 //! O nó não codifica nada: o app passa quadros prontos (`carillon-screen`).
+//!
+//! Compatibilidade: a tela usa os mesmos quadros de antes (`ScreenLive`...); a câmera
+//! tem os seus (`CameraLive`...), que versões antigas simplesmente ignoram.
 
 use std::{
     collections::BTreeMap,
@@ -27,7 +31,44 @@ pub struct ScreenInfo {
     pub fps: u8,
 }
 
-/// Quem está ao vivo numa sala.
+/// O que se transmite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum MediaKind {
+    Screen,
+    Camera,
+}
+
+impl MediaKind {
+    fn tag(self) -> u8 {
+        match self {
+            MediaKind::Screen => STREAM_SCREEN,
+            MediaKind::Camera => STREAM_CAMERA,
+        }
+    }
+
+    fn live(self, room: Room, info: Option<ScreenInfo>) -> Wire {
+        match self {
+            MediaKind::Screen => Wire::ScreenLive { room, info },
+            MediaKind::Camera => Wire::CameraLive { room, info },
+        }
+    }
+
+    fn watch(self, room: Room, on: bool) -> Wire {
+        match self {
+            MediaKind::Screen => Wire::ScreenWatch { room, on },
+            MediaKind::Camera => Wire::CameraWatch { room, on },
+        }
+    }
+
+    fn key(self) -> Wire {
+        match self {
+            MediaKind::Screen => Wire::ScreenKey,
+            MediaKind::Camera => Wire::CameraKey,
+        }
+    }
+}
+
+/// Quem está transmitindo numa sala.
 #[derive(Debug, Clone)]
 pub struct Live {
     pub user: UserId,
@@ -59,104 +100,182 @@ pub(super) struct Watcher {
     need_key: bool,
 }
 
-/// Reordenação do lado de quem assiste.
-#[derive(Default)]
+/// Reordenação do lado de quem assiste (uma por transmissão assistida).
 pub(super) struct Watching {
-    device: Option<DeviceId>,
-    user: Option<UserId>,
+    user: UserId,
     last: Option<u32>,
     buf: BTreeMap<u32, (Option<u32>, Vec<u8>)>,
     gap_since: Option<Instant>,
     last_key_req: Option<Instant>,
 }
 
+impl Watching {
+    fn new(user: UserId) -> Self {
+        Watching { user, last: None, buf: BTreeMap::new(), gap_since: None, last_key_req: None }
+    }
+}
+
+/// Estado de vídeo do nó.
+#[derive(Default)]
+pub(super) struct Media {
+    me: HashMap<MediaKind, (Room, ScreenInfo)>,
+    peers: HashMap<(DeviceId, MediaKind), (UserId, Room, ScreenInfo)>,
+    watchers: HashMap<(DeviceId, MediaKind), Watcher>,
+    watching: HashMap<(DeviceId, MediaKind), Watching>,
+    sinks: HashMap<MediaKind, ScreenSink>,
+    audio_sink: Option<ScreenSink>,
+}
+
 /// Quadros na rua por espectador antes de considerar a conexão dele entupida.
 const MAX_INFLIGHT: usize = 4;
 const MAX_FRAME: usize = 16 << 20;
 pub(super) const STREAM_SCREEN: u8 = b'S';
+pub(super) const STREAM_CAMERA: u8 = b'C';
+pub(super) const DGRAM_SCREEN_AUDIO: u8 = b'A';
 
 impl Node {
+    fn media(&self) -> std::sync::MutexGuard<'_, Media> {
+        self.inner.media.lock().unwrap()
+    }
+
     // ------------------------------------------------------------ consultas
 
-    /// Quem está transmitindo na sala (eu incluso).
-    pub fn screen_live(&self, room: &Room) -> Vec<Live> {
+    /// Quem está transmitindo `kind` na sala (eu incluso).
+    pub fn media_live(&self, kind: MediaKind, room: &Room) -> Vec<Live> {
+        let me = self.user_id();
+        let m = self.media();
         let mut v = Vec::new();
-        if let Some((r, info)) = *self.inner.screen_me.lock().unwrap()
-            && r == *room
-            && let Some(me) = self.user_id()
+        if let Some((r, info)) = m.me.get(&kind)
+            && r == room
+            && let Some(me) = me
         {
-            v.push(Live { user: me, info, me: true });
+            v.push(Live { user: me, info: *info, me: true });
         }
-        for (u, r, info) in self.inner.screen_peers.lock().unwrap().values() {
-            if r == room && !v.iter().any(|l: &Live| l.user == *u) {
+        for ((_, k), (u, r, info)) in &m.peers {
+            if *k == kind && r == room && !v.iter().any(|l: &Live| l.user == *u) {
                 v.push(Live { user: *u, info: *info, me: false });
             }
         }
+        v.sort_by_key(|l| (!l.me, *l.user.as_bytes()));
         v
     }
 
-    /// Estou transmitindo?
-    pub fn screen_sharing(&self) -> Option<ScreenInfo> {
-        self.inner.screen_me.lock().unwrap().map(|x| x.1)
+    pub fn media_sharing(&self, kind: MediaKind) -> Option<ScreenInfo> {
+        self.media().me.get(&kind).map(|x| x.1)
     }
 
-    /// Quantos estão me assistindo.
-    pub fn screen_watchers(&self) -> Vec<UserId> {
-        let mut v: Vec<UserId> = self.inner.screen_watchers.lock().unwrap().values().map(|w| w.user).collect();
+    /// Quem está me assistindo.
+    pub fn media_watchers(&self, kind: MediaKind) -> Vec<UserId> {
+        let mut v: Vec<UserId> = self.media().watchers.iter().filter(|((_, k), _)| *k == kind).map(|(_, w)| w.user).collect();
         v.sort();
         v.dedup();
         v
     }
 
     /// Quem estou assistindo.
+    pub fn media_watching(&self, kind: MediaKind) -> Vec<UserId> {
+        let mut v: Vec<UserId> = self.media().watching.iter().filter(|((_, k), _)| *k == kind).map(|(_, w)| w.user).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    // atalhos da tela (uma transmissão assistida por vez)
+    pub fn screen_live(&self, room: &Room) -> Vec<Live> {
+        self.media_live(MediaKind::Screen, room)
+    }
+    pub fn screen_sharing(&self) -> Option<ScreenInfo> {
+        self.media_sharing(MediaKind::Screen)
+    }
+    pub fn screen_watchers(&self) -> Vec<UserId> {
+        self.media_watchers(MediaKind::Screen)
+    }
     pub fn screen_watching(&self) -> Option<UserId> {
-        self.inner.screen_watching.lock().unwrap().user
+        self.media_watching(MediaKind::Screen).first().copied()
+    }
+    pub fn screen_start(&self, info: ScreenInfo) -> Result<()> {
+        self.media_start(MediaKind::Screen, info)
+    }
+    pub fn screen_stop(&self) {
+        self.media_stop(MediaKind::Screen)
+    }
+    pub fn screen_send(&self, seq: u32, key: bool, data: Vec<u8>) -> SendReport {
+        self.media_send(MediaKind::Screen, seq, key, data)
+    }
+    pub fn set_screen_sink(&self, sink: Option<ScreenSink>) {
+        self.set_media_sink(MediaKind::Screen, sink)
+    }
+    /// Assiste a tela de alguém (ou para, com None): uma por vez.
+    pub fn screen_watch(&self, user: Option<UserId>) -> Result<()> {
+        for u in self.media_watching(MediaKind::Screen) {
+            if Some(u) != user {
+                let _ = self.media_watch(MediaKind::Screen, u, false);
+            }
+        }
+        match user {
+            Some(u) => self.media_watch(MediaKind::Screen, u, true),
+            None => {
+                self.emit(Event::Screen);
+                Ok(())
+            }
+        }
+    }
+    pub fn screen_request_key(&self) {
+        for u in self.media_watching(MediaKind::Screen) {
+            self.media_request_key(MediaKind::Screen, u);
+        }
     }
 
     // ------------------------------------------------------------ transmitir
 
     /// Começa a transmitir na sala de voz em que estou.
-    pub fn screen_start(&self, info: ScreenInfo) -> Result<()> {
+    pub fn media_start(&self, kind: MediaKind, info: ScreenInfo) -> Result<()> {
         let me = self.user_id().context("crie sua conta antes")?;
         let room = self.voice_state().room.context("entre numa chamada ou canal de voz antes")?;
         if let Room::Channel(g, _) = room {
             let s = self.guild(&g).context("guilda desconhecida")?;
             ensure!(s.can(&me, perm::SPEAK), "você não tem permissão para falar nem transmitir neste canal");
         }
-        *self.inner.screen_me.lock().unwrap() = Some((room, info));
-        self.screen_announce(room, Some(info));
+        self.media().me.insert(kind, (room, info));
+        self.media_announce(kind, room, Some(info));
         self.emit(Event::Screen);
         Ok(())
     }
 
-    pub fn screen_stop(&self) {
-        let old = self.inner.screen_me.lock().unwrap().take();
-        self.inner.screen_watchers.lock().unwrap().clear();
+    pub fn media_stop(&self, kind: MediaKind) {
+        let old = {
+            let mut m = self.media();
+            m.watchers.retain(|(_, k), _| *k != kind);
+            m.me.remove(&kind)
+        };
         if let Some((room, _)) = old {
-            self.screen_announce(room, None);
+            self.media_announce(kind, room, None);
             self.emit(Event::Screen);
         }
     }
 
-    fn screen_announce(&self, room: Room, info: Option<ScreenInfo>) {
+    fn media_announce(&self, kind: MediaKind, room: Room, info: Option<ScreenInfo>) {
         let sessions: Vec<Session> = self.inner.sessions.lock().unwrap().values().filter(|s| s.alive()).cloned().collect();
         for s in sessions {
             if self.voice_audience(&room, &s) {
-                let _ = s.tx.send(Wire::ScreenLive { room, info });
+                let _ = s.tx.send(kind.live(room, info));
             }
         }
     }
 
     /// Manda um quadro codificado para quem está assistindo.
-    pub fn screen_send(&self, seq: u32, key: bool, data: Vec<u8>) -> SendReport {
-        let Some((room, _)) = *self.inner.screen_me.lock().unwrap() else { return SendReport::default() };
+    pub fn media_send(&self, kind: MediaKind, seq: u32, key: bool, data: Vec<u8>) -> SendReport {
+        let sessions = self.inner.sessions.lock().unwrap().clone();
+        let mut m = self.media();
+        let Some((room, _)) = m.me.get(&kind).copied() else { return SendReport::default() };
         let data = bytes::Bytes::from(data);
         let mut rep = SendReport::default();
-        let sessions = self.inner.sessions.lock().unwrap().clone();
-        let mut watchers = self.inner.screen_watchers.lock().unwrap();
-        watchers.retain(|d, _| sessions.get(d).is_some_and(|s| s.alive()));
-        rep.watchers = watchers.len();
-        for (dev, w) in watchers.iter_mut() {
+        m.watchers.retain(|(d, _), _| sessions.get(d).is_some_and(|s| s.alive()));
+        for ((dev, k), w) in m.watchers.iter_mut() {
+            if *k != kind {
+                continue;
+            }
+            rep.watchers += 1;
             if w.need_key && !key {
                 rep.want_key = true;
                 continue;
@@ -177,13 +296,13 @@ impl Node {
             let inflight = w.inflight.clone();
             inflight.fetch_add(1, Ordering::Relaxed);
             let data = data.clone();
-            let rid = room.id();
+            let (rid, tag) = (room.id(), kind.tag());
             self.inner.rt.spawn(async move {
                 let r = async {
                     let mut st = s.conn.open_uni().await?;
                     let h = postcard::to_stdvec(&hdr)?;
                     let mut head = Vec::with_capacity(16 + h.len());
-                    head.push(STREAM_SCREEN);
+                    head.push(tag);
                     head.extend_from_slice(&rid);
                     head.extend_from_slice(&(h.len() as u32).to_be_bytes());
                     head.extend_from_slice(&h);
@@ -195,74 +314,113 @@ impl Node {
                 }
                 .await;
                 if let Err(e) = r {
-                    debug!("quadro de tela: {e:#}");
+                    debug!("quadro de vídeo: {e:#}");
                 }
                 inflight.fetch_sub(1, Ordering::Relaxed);
             });
         }
-        if rep.congested {
-            debug!("tela: espectador entupido");
-        }
         rep
+    }
+
+    /// Som da tela (pacote Opus) para quem assiste a minha tela.
+    pub fn screen_audio_send(&self, packet: &[u8]) {
+        let sessions = self.inner.sessions.lock().unwrap().clone();
+        let m = self.media();
+        let Some((room, _)) = m.me.get(&MediaKind::Screen).copied() else { return };
+        let mut d = Vec::with_capacity(packet.len() + 9);
+        d.push(DGRAM_SCREEN_AUDIO);
+        d.extend_from_slice(&room.id());
+        d.extend_from_slice(packet);
+        let d = bytes::Bytes::from(d);
+        for (dev, _) in m.watchers.keys().filter(|(_, k)| *k == MediaKind::Screen) {
+            if let Some(s) = sessions.get(dev)
+                && s.alive()
+            {
+                let _ = s.conn.send_datagram(d.clone());
+            }
+        }
     }
 
     // ------------------------------------------------------------ assistir
 
-    pub fn set_screen_sink(&self, sink: Option<ScreenSink>) {
-        *self.inner.screen_sink.lock().unwrap() = sink;
+    pub fn set_media_sink(&self, kind: MediaKind, sink: Option<ScreenSink>) {
+        let mut m = self.media();
+        match sink {
+            Some(s) => m.sinks.insert(kind, s),
+            None => m.sinks.remove(&kind),
+        };
     }
 
-    /// Assiste (ou para de assistir, com None) a tela de alguém da minha sala.
-    pub fn screen_watch(&self, user: Option<UserId>) -> Result<()> {
-        let old = std::mem::take(&mut *self.inner.screen_watching.lock().unwrap());
+    /// Recebe o som da tela de quem estou assistindo.
+    pub fn set_screen_audio_sink(&self, sink: Option<ScreenSink>) {
+        self.media().audio_sink = sink;
+    }
+
+    /// Começa/para de assistir a transmissão `kind` de alguém da minha sala.
+    pub fn media_watch(&self, kind: MediaKind, user: UserId, on: bool) -> Result<()> {
         let room = self.voice_state().room;
-        if let (Some(dev), Some(room)) = (old.device, room)
-            && let Some(s) = self.inner.sessions.lock().unwrap().get(&dev)
-        {
-            let _ = s.tx.send(Wire::ScreenWatch { room, on: false });
-        }
-        if let Some(u) = user {
-            let room = room.context("entre na chamada para assistir")?;
-            let dev = self
-                .inner
-                .screen_peers
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|(_, (uu, r, _))| *uu == u && *r == room)
-                .map(|(d, _)| *d)
-                .context("essa pessoa não está transmitindo")?;
-            let s = self.inner.sessions.lock().unwrap().get(&dev).cloned().context("sem conexão com essa pessoa")?;
-            *self.inner.screen_watching.lock().unwrap() = Watching { device: Some(dev), user: Some(u), ..Default::default() };
-            let _ = s.tx.send(Wire::ScreenWatch { room, on: true });
+        let devs: Vec<DeviceId> = {
+            let m = self.media();
+            if on {
+                let room = room.context("entre na chamada para assistir")?;
+                m.peers.iter().filter(|((_, k), (u, r, _))| *k == kind && *u == user && *r == room).map(|((d, _), _)| *d).collect()
+            } else {
+                m.watching.iter().filter(|((_, k), w)| *k == kind && w.user == user).map(|((d, _), _)| *d).collect()
+            }
+        };
+        ensure!(!on || !devs.is_empty(), "essa pessoa não está transmitindo");
+        let sessions = self.inner.sessions.lock().unwrap().clone();
+        for d in devs {
+            {
+                let mut m = self.media();
+                if on {
+                    m.watching.entry((d, kind)).or_insert_with(|| Watching::new(user));
+                } else {
+                    m.watching.remove(&(d, kind));
+                }
+            }
+            if let (Some(room), Some(s)) = (room, sessions.get(&d)) {
+                let _ = s.tx.send(kind.watch(room, on));
+            }
         }
         self.emit(Event::Screen);
         Ok(())
     }
 
-    /// O decodificador se perdeu: pede um quadro-chave a quem estou assistindo.
-    pub fn screen_request_key(&self) {
-        let mut w = self.inner.screen_watching.lock().unwrap();
-        if w.last_key_req.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
-            return;
-        }
-        w.last_key_req = Some(Instant::now());
-        w.last = None;
-        w.buf.clear();
-        if let Some(dev) = w.device
-            && let Some(s) = self.inner.sessions.lock().unwrap().get(&dev)
-        {
-            let _ = s.tx.send(Wire::ScreenKey);
+    /// O decodificador se perdeu: pede um quadro-chave.
+    pub fn media_request_key(&self, kind: MediaKind, user: UserId) {
+        let devs: Vec<DeviceId> = {
+            let mut m = self.media();
+            m.watching
+                .iter_mut()
+                .filter(|((_, k), w)| *k == kind && w.user == user)
+                .filter_map(|((d, _), w)| {
+                    if w.last_key_req.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+                        return None;
+                    }
+                    w.last_key_req = Some(Instant::now());
+                    w.last = None;
+                    w.buf.clear();
+                    Some(*d)
+                })
+                .collect()
+        };
+        let sessions = self.inner.sessions.lock().unwrap();
+        for d in devs {
+            if let Some(s) = sessions.get(&d) {
+                let _ = s.tx.send(kind.key());
+            }
         }
     }
 
     // ------------------------------------------------------------ rede
 
     pub(super) fn screen_session_start(&self, s: &Session) {
-        if let Some((room, info)) = *self.inner.screen_me.lock().unwrap()
-            && self.voice_audience(&room, s)
-        {
-            let _ = s.tx.send(Wire::ScreenLive { room, info: Some(info) });
+        let mine: Vec<(MediaKind, Room, ScreenInfo)> = self.media().me.iter().map(|(k, (r, i))| (*k, *r, *i)).collect();
+        for (kind, room, info) in mine {
+            if self.voice_audience(&room, s) {
+                let _ = s.tx.send(kind.live(room, Some(info)));
+            }
         }
         let n = self.clone();
         let sess = s.clone();
@@ -272,9 +430,11 @@ impl Node {
                 let sess = sess.clone();
                 tokio::spawn(async move {
                     let r = async {
-                        if recv.read_u8().await? != STREAM_SCREEN {
-                            return anyhow::Ok(());
-                        }
+                        let kind = match recv.read_u8().await? {
+                            STREAM_SCREEN => MediaKind::Screen,
+                            STREAM_CAMERA => MediaKind::Camera,
+                            _ => return anyhow::Ok(()),
+                        };
                         let mut rid = [0u8; 8];
                         recv.read_exact(&mut rid).await?;
                         let hl = recv.read_u32().await? as usize;
@@ -283,7 +443,7 @@ impl Node {
                         recv.read_exact(&mut h).await?;
                         let hdr: FrameHdr = postcard::from_bytes(&h)?;
                         let data = recv.read_to_end(MAX_FRAME).await?;
-                        n.screen_frame(&sess, rid, hdr, data);
+                        n.media_frame(&sess, kind, rid, hdr, data);
                         Ok(())
                     }
                     .await;
@@ -296,15 +456,14 @@ impl Node {
     }
 
     pub(super) fn screen_session_end(&self, device: &DeviceId) {
-        let mut changed = self.inner.screen_peers.lock().unwrap().remove(device).is_some();
-        changed |= self.inner.screen_watchers.lock().unwrap().remove(device).is_some();
-        {
-            let mut w = self.inner.screen_watching.lock().unwrap();
-            if w.device == Some(*device) {
-                *w = Watching::default();
-                changed = true;
-            }
-        }
+        let changed = {
+            let mut m = self.media();
+            let before = m.peers.len() + m.watchers.len() + m.watching.len();
+            m.peers.retain(|(d, _), _| d != device);
+            m.watchers.retain(|(d, _), _| d != device);
+            m.watching.retain(|(d, _), _| d != device);
+            before != m.peers.len() + m.watchers.len() + m.watching.len()
+        };
         if changed {
             self.emit(Event::Screen);
         }
@@ -313,55 +472,41 @@ impl Node {
     /// Depois de mudanças de sala (minha ou dos outros): limpa o que não vale mais.
     pub(super) fn screen_prune(&self) {
         let my_room = self.voice_state().room;
-        let mut changed = false;
-        // eu saí da sala em que transmitia
-        let me_live = *self.inner.screen_me.lock().unwrap();
-        if let Some((r, _)) = me_live
-            && my_room != Some(r)
-        {
-            self.screen_stop();
-        }
         let peers = self.inner.voice_peers.lock().unwrap().clone();
         let in_room = |d: &DeviceId, room: &Room| peers.get(d).is_some_and(|(_, st)| st.room.as_ref() == Some(room));
-        self.inner.screen_peers.lock().unwrap().retain(|d, (_, r, _)| {
-            let keep = in_room(d, r);
-            changed |= !keep;
-            keep
-        });
-        if let Some(room) = my_room {
-            self.inner.screen_watchers.lock().unwrap().retain(|d, _| {
-                let keep = in_room(d, &room);
-                changed |= !keep;
-                keep
-            });
+        // eu saí da sala em que transmitia
+        let stale: Vec<MediaKind> = self.media().me.iter().filter(|(_, (r, _))| my_room != Some(*r)).map(|(k, _)| *k).collect();
+        for k in stale {
+            self.media_stop(k);
         }
-        {
-            let live = self.inner.screen_peers.lock().unwrap().clone();
-            let mut w = self.inner.screen_watching.lock().unwrap();
-            if let Some(d) = w.device
-                && (my_room.is_none() || !live.get(&d).is_some_and(|(_, r, _)| Some(*r) == my_room))
-            {
-                *w = Watching::default();
-                changed = true;
+        let changed = {
+            let mut m = self.media();
+            let before = m.peers.len() + m.watchers.len() + m.watching.len();
+            m.peers.retain(|(d, _), (_, r, _)| in_room(d, r));
+            match my_room {
+                Some(room) => m.watchers.retain(|(d, _), _| in_room(d, &room)),
+                None => m.watchers.clear(),
             }
-        }
+            let live = m.peers.clone();
+            m.watching.retain(|key, _| my_room.is_some() && live.get(key).is_some_and(|(_, r, _)| Some(*r) == my_room));
+            before != m.peers.len() + m.watchers.len() + m.watching.len()
+        };
         if changed {
             self.emit(Event::Screen);
         }
     }
 
-    fn screen_frame(&self, s: &Session, rid: [u8; 8], hdr: FrameHdr, data: Vec<u8>) {
+    fn media_frame(&self, s: &Session, kind: MediaKind, rid: [u8; 8], hdr: FrameHdr, data: Vec<u8>) {
         let Some(room) = self.voice_state().room else { return };
         if rid != room.id() {
             return;
         }
         let mut out: Vec<Vec<u8>> = Vec::new();
         let mut need_key = false;
-        {
-            let mut w = self.inner.screen_watching.lock().unwrap();
-            if w.device != Some(s.device) {
-                return;
-            }
+        let sink = {
+            let mut m = self.media();
+            let sink = m.sinks.get(&kind).cloned();
+            let Some(w) = m.watching.get_mut(&(s.device, kind)) else { return };
             if hdr.prev.is_none() {
                 // quadro-chave: recomeça daqui
                 w.buf.retain(|k, _| *k > hdr.seq);
@@ -392,14 +537,11 @@ impl Node {
                 w.gap_since = None;
                 need_key = true;
             }
-        }
+            sink
+        };
         if need_key {
-            self.screen_request_key();
+            self.media_request_key(kind, s.user);
         }
-        if out.is_empty() {
-            return;
-        }
-        let sink = self.inner.screen_sink.lock().unwrap().clone();
         if let Some(f) = sink {
             for d in out {
                 f(s.user, d);
@@ -407,9 +549,35 @@ impl Node {
         }
     }
 
+    /// Datagrama de som da tela (`A` + sala + Opus).
+    pub(super) fn screen_audio_datagram(&self, s: &Session, d: &[u8]) {
+        if d.len() < 10 {
+            return;
+        }
+        let Some(room) = self.voice_state().room else { return };
+        if d[1..9] != room.id() {
+            return;
+        }
+        let sink = {
+            let m = self.media();
+            if !m.watching.contains_key(&(s.device, MediaKind::Screen)) {
+                return;
+            }
+            m.audio_sink.clone()
+        };
+        if let Some(f) = sink {
+            f(s.user, d[9..].to_vec());
+        }
+    }
+
     pub(super) fn handle_screen(&self, w: Wire, s: &Session) {
+        let (kind, w) = match w {
+            w @ (Wire::ScreenLive { .. } | Wire::ScreenWatch { .. } | Wire::ScreenKey) => (MediaKind::Screen, w),
+            w @ (Wire::CameraLive { .. } | Wire::CameraWatch { .. } | Wire::CameraKey) => (MediaKind::Camera, w),
+            _ => return,
+        };
         match w {
-            Wire::ScreenLive { room, info } => {
+            Wire::ScreenLive { room, info } | Wire::CameraLive { room, info } => {
                 let valid = info.is_some()
                     && self.inner.voice_peers.lock().unwrap().get(&s.device).is_some_and(|(_, st)| st.room == Some(room))
                     && match room {
@@ -417,39 +585,39 @@ impl Node {
                         Room::Dm(..) => true,
                     };
                 {
-                    let mut m = self.inner.screen_peers.lock().unwrap();
+                    let mut m = self.media();
                     match info {
                         Some(i) if valid => {
-                            m.insert(s.device, (s.user, room, i));
+                            m.peers.insert((s.device, kind), (s.user, room, i));
                         }
                         _ => {
-                            m.remove(&s.device);
+                            m.peers.remove(&(s.device, kind));
                         }
                     }
                 }
                 self.screen_prune();
                 self.emit(Event::Screen);
             }
-            Wire::ScreenWatch { room, on } => {
-                let mine = *self.inner.screen_me.lock().unwrap();
+            Wire::ScreenWatch { room, on } | Wire::CameraWatch { room, on } => {
                 let ok = on
-                    && mine.is_some_and(|(r, _)| r == room)
+                    && self.media().me.get(&kind).is_some_and(|(r, _)| *r == room)
                     && self.inner.voice_peers.lock().unwrap().get(&s.device).is_some_and(|(_, st)| st.room == Some(room));
                 let changed = {
-                    let mut m = self.inner.screen_watchers.lock().unwrap();
+                    let mut m = self.media();
                     if ok {
-                        m.insert(s.device, Watcher { user: s.user, inflight: Default::default(), last: None, need_key: true })
+                        m.watchers
+                            .insert((s.device, kind), Watcher { user: s.user, inflight: Default::default(), last: None, need_key: true })
                             .is_none()
                     } else {
-                        m.remove(&s.device).is_some()
+                        m.watchers.remove(&(s.device, kind)).is_some()
                     }
                 };
                 if changed {
                     self.emit(Event::Screen);
                 }
             }
-            Wire::ScreenKey => {
-                if let Some(w) = self.inner.screen_watchers.lock().unwrap().get_mut(&s.device) {
+            Wire::ScreenKey | Wire::CameraKey => {
+                if let Some(w) = self.media().watchers.get_mut(&(s.device, kind)) {
                     w.need_key = true;
                 }
             }

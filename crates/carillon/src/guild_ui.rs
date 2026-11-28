@@ -893,7 +893,7 @@ impl App {
                     .width(Length::Fill)
                     .padding([7, 8])
                     .style(btn_item(here))
-                    .on_press_maybe((can && !here).then_some(Msg::V(crate::voice_ui::VMsg::Join(carillon_core::Room::Channel(g, c.id))))),
+                    .on_press_maybe(can.then_some(Msg::V(crate::voice_ui::VMsg::Join(carillon_core::Room::Channel(g, c.id))))),
             );
             if let Some(people) = in_voice.get(&c.id)
                 && !people.is_empty()
