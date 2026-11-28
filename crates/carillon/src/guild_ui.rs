@@ -11,8 +11,8 @@ use carillon_core::{
 use iced::{
     Alignment, Color, Element, Length, Task, alignment,
     widget::{
-        Column, button, column, container, image, mouse_area, operation, row, scrollable, space, stack, text,
-        text_input, toggler, tooltip,
+        Column, button, column, container, image, mouse_area, operation, rich_text, row, scrollable, space, span,
+        stack, text, text_input, toggler, tooltip,
     },
 };
 
@@ -136,6 +136,8 @@ pub enum GMsg {
     ConfirmLeave,
     ToggleMembers,
     Edit(MsgId),
+    /// Insere `@usuario ` no compositor.
+    Mention(String),
 }
 
 /// Paleta de cores de cargos (estilo Discord, ajustada ao tema).
@@ -253,6 +255,9 @@ impl App {
         let open = self.open_view(View::Channel(g, ch));
         match v {
             "guild" => {}
+            "guild-mention" => {
+                return Some(open.chain(Task::done(Msg::Composer("oi @".into()))));
+            }
             "guild-menu" => self.guild_menu = true,
             "guild-add" => self.modal = Some(Modal::Guild(GModal::Add(GuildAdd { name: String::new(), code: String::new(), error: None, joining: false }))),
             "guild-invite" => return Some(Task::batch([open, self.update_guild(GMsg::Invite(g))])),
@@ -297,10 +302,10 @@ impl App {
                     if viewing && self.focused {
                         n.mark_channel_read(&guild, &channel);
                     }
-                    // menção: @apelido
-                    let mention = format!("@{}", self.me_nick).to_lowercase();
-                    if m.body.to_lowercase().contains(&mention) && !(viewing && self.focused)
+                    // menção: @usuario
+                    if !(viewing && self.focused)
                         && let Some(s) = self.state(&guild)
+                        && me.is_some_and(|me| s.mentions_user(&m.body, &me))
                     {
                         let ch = s.channels.iter().find(|c| c.id == channel).map(|c| c.name.clone()).unwrap_or_default();
                         crate::notify(&format!("{} em #{ch} ({})", s.name_of(&m.author), s.name), &m.body);
@@ -697,6 +702,20 @@ impl App {
                 }
             }
             GMsg::ToggleMembers => self.hide_members = !self.hide_members,
+            GMsg::Mention(h) => {
+                if matches!(self.modal, Some(Modal::Guild(GModal::Member(_)))) {
+                    self.modal = None;
+                }
+                // completa o "@pedaço" que estiver no fim, ou acrescenta
+                let cut = self.composer.rfind('@').filter(|i| !self.composer[*i..].contains(char::is_whitespace));
+                if let Some(i) = cut {
+                    self.composer.truncate(i);
+                } else if !self.composer.is_empty() && !self.composer.ends_with(' ') {
+                    self.composer.push(' ');
+                }
+                self.composer.push_str(&format!("@{h} "));
+                return Task::batch([operation::focus(COMPOSER), operation::move_cursor_to_end(COMPOSER)]);
+            }
             GMsg::Edit(id) => {
                 if let Some(m) = self.gmessages.iter().find(|m| m.id == id) {
                     self.editing = Some(id);
@@ -954,6 +973,31 @@ impl App {
             "Você não tem permissão para escrever aqui".to_string()
         };
         let composer = self.composer_box(placeholder, can_send);
+        let sugg = if self.editing.is_none() { self.mention_suggestions(s) } else { vec![] };
+        let composer: Element<_> = if sugg.is_empty() {
+            composer
+        } else {
+            let mut list = column![text("MEMBROS").size(11).font(SEMIBOLD).color(FAINT)].spacing(2);
+            for (h, nick, u) in sugg {
+                let av = if Some(u) == me { self.me_avatar.as_ref() } else { self.mavatars.get(&u).map(|a| &a.1) };
+                list = list.push(
+                    button(
+                        row![
+                            avatar(av, nick, &u, 24.0),
+                            text(nick.to_string()).size(14).font(MEDIUM).color(s.color(&u).map(rgb).unwrap_or(TEXT)),
+                            text(format!("@{h}")).size(13).color(FAINT),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .padding([5, 8])
+                    .style(btn_item(false))
+                    .on_press(Msg::G(GMsg::Mention(h.to_string()))),
+                );
+            }
+            column![container(list).padding(8).width(Length::Fill).style(card), composer].spacing(6).into()
+        };
 
         let chat = column![
             log,
@@ -976,7 +1020,7 @@ impl App {
         let color = s.color(&m.author).map(rgb).unwrap_or(if mine { ACCENT2 } else { TEXT });
         let av = if mine { self.me_avatar.as_ref() } else { self.mavatars.get(&m.author).map(|a| &a.1) };
         let hovered = self.hovered == Some(m.id);
-        let mention = !mine && m.body.to_lowercase().contains(&format!("@{}", self.me_nick).to_lowercase());
+        let mention = !mine && me.is_some_and(|me| s.mentions_user(&m.body, &me));
 
         let mut body = Column::new().spacing(6);
         if let Some(r) = m.reply
@@ -989,7 +1033,7 @@ impl App {
             );
         }
         if !m.body.is_empty() {
-            let mut line = row![text(m.body.clone()).size(15).color(TEXT).line_height(1.4)].spacing(6).align_y(Alignment::End);
+            let mut line = row![self.body_text(s, &m.body)].spacing(6).align_y(Alignment::End);
             if m.edited > 0 {
                 line = line.push(text("(editado)").size(11).color(FAINT));
             }
@@ -1073,6 +1117,62 @@ impl App {
                 }
             });
         mouse_area(content).on_enter(Msg::Hover(Some(m.id))).on_exit(Msg::Unhover(m.id)).into()
+    }
+
+    /// Texto da mensagem com as menções destacadas (mostra o apelido; clicável).
+    fn body_text<'a>(&'a self, s: &'a GuildState, body: &'a str) -> Element<'a, Msg> {
+        let ms = s.mentions(body);
+        if ms.is_empty() {
+            return text(body.to_string()).size(15).color(TEXT).line_height(1.4).into();
+        }
+        let me = self.me();
+        let mut spans = Vec::new();
+        let mut last = 0;
+        for (a, b, u) in ms {
+            if a > last {
+                spans.push(span(body[last..a].to_string()));
+            }
+            let name = format!("@{}", s.name_of(&u));
+            let bg = if Some(u) == me { Color { a: 0.35, ..ACCENT } } else { Color { a: 0.18, ..ACCENT } };
+            spans.push(
+                span(name)
+                    .color(ACCENT2)
+                    .font(SEMIBOLD)
+                    .background(bg)
+                    .border(iced::border::rounded(4))
+                    .padding([0, 2])
+                    .link(u),
+            );
+            last = b;
+        }
+        if last < body.len() {
+            spans.push(span(body[last..].to_string()));
+        }
+        let g = s.id;
+        rich_text(spans)
+            .size(15)
+            .color(TEXT)
+            .line_height(1.4)
+            .on_link_click(move |u: EndpointId| Msg::G(GMsg::Member(g, u)))
+            .into()
+    }
+
+    /// Sugestões ao digitar `@`: (usuário, apelido) que combinam.
+    fn mention_suggestions<'a>(&'a self, s: &'a GuildState) -> Vec<(&'a str, &'a str, EndpointId)> {
+        let Some(i) = self.composer.rfind('@') else { return vec![] };
+        let q = &self.composer[i + 1..];
+        if q.contains(char::is_whitespace) || self.composer[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric()) {
+            return vec![];
+        }
+        let q = guild::slug(q);
+        let q = if q == "membro" && !self.composer[i + 1..].contains("membro") { String::new() } else { q };
+        let mut v: Vec<(&str, &str, EndpointId)> = guild::sorted_members(s)
+            .into_iter()
+            .filter_map(|m| s.handle_of(&m.user).map(|h| (h, m.nick.as_str(), m.user)))
+            .filter(|(h, n, _)| q.is_empty() || h.starts_with(&q) || guild::slug(n).starts_with(&q))
+            .collect();
+        v.truncate(6);
+        v
     }
 
     /// Ninguém (além de mim) que poderia ter o arquivo está online?
@@ -1382,6 +1482,7 @@ impl App {
                 avatar_presence(av, &m.nick, &f.user, 72.0, online, CARD),
                 column![
                     title,
+                    text(format!("@{}", s.handle_of(&f.user).unwrap_or("?"))).size(14).color(ACCENT2),
                     text(format!("Na guilda desde {}", ui::fmt_time(m.joined))).size(12).color(MUTED),
                     text(if friend { "Seu amigo".to_string() } else { format!("ID {}", f.user.fmt_short()) }).size(12).color(FAINT),
                 ]
@@ -1391,6 +1492,21 @@ impl App {
             .align_y(Alignment::Center),
         ]
         .spacing(16);
+        if !mine && let Some(h) = s.handle_of(&f.user) {
+            col = col.push(
+                row![
+                    button(row![text("@").size(14).font(BOLD), text("Mencionar").size(13).font(MEDIUM)].spacing(6).align_y(Alignment::Center))
+                        .padding([7, 12])
+                        .style(btn_secondary)
+                        .on_press(Msg::G(GMsg::Mention(h.to_string()))),
+                    button(row![icon(&ICONS.copy, 14.0, TEXT), text("Copiar usuário").size(13).font(MEDIUM)].spacing(6).align_y(Alignment::Center))
+                        .padding([7, 12])
+                        .style(btn_secondary)
+                        .on_press(Msg::G(GMsg::Copy(format!("@{h}")))),
+                ]
+                .spacing(8),
+            );
+        }
 
         // cargos
         let can_roles = my & perm::MANAGE_ROLES != 0 && (mine || outranks);
@@ -1736,7 +1852,7 @@ impl App {
                 avatar_presence(av, &m.nick, &m.user, 34.0, online, CARD),
                 column![
                     text(m.nick.clone()).size(14).font(MEDIUM).color(s.color(&m.user).map(rgb).unwrap_or(TEXT)),
-                    text(format!("desde {}", ui::fmt_time(m.joined))).size(11).color(FAINT)
+                    text(format!("@{} · desde {}", s.handle_of(&m.user).unwrap_or("?"), ui::fmt_time(m.joined))).size(11).color(FAINT)
                 ]
                 .spacing(1)
                 .width(Length::Fill),

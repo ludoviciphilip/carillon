@@ -246,6 +246,9 @@ pub struct GuildState {
     pub codes: HashMap<DeviceId, String>,
     pub dissolved: Option<i64>,
     pub audit: Vec<AuditEntry>,
+    /// Nome de usuário na guilda (`@luisteste`): único, sem espaços nem acentos,
+    /// fixo desde a primeira entrada. Calculado aqui, igual em todo PC.
+    pub handles: HashMap<UserId, String>,
 }
 
 pub enum MsgCheck {
@@ -281,7 +284,56 @@ impl GuildState {
             codes: HashMap::new(),
             dissolved: None,
             audit: Vec::new(),
+            handles: HashMap::new(),
         }
+    }
+
+    fn assign_handle(&mut self, u: UserId, nick: &str) {
+        if self.handles.contains_key(&u) {
+            return;
+        }
+        let base = slug(nick);
+        let taken: HashSet<&str> = self.handles.values().map(String::as_str).collect();
+        let mut h = base.clone();
+        let mut i = 2;
+        while taken.contains(h.as_str()) || h == "todos" {
+            h = format!("{base}{i}");
+            i += 1;
+        }
+        self.handles.insert(u, h);
+    }
+
+    pub fn handle_of(&self, u: &UserId) -> Option<&str> {
+        self.handles.get(u).map(String::as_str)
+    }
+
+    pub fn user_by_handle(&self, h: &str) -> Option<UserId> {
+        let h = h.to_lowercase();
+        self.handles.iter().find(|(_, v)| **v == h).map(|(u, _)| *u)
+    }
+
+    /// Menções `@usuario` no texto: (início, fim, conta) em bytes.
+    pub fn mentions(&self, body: &str) -> Vec<(usize, usize, UserId)> {
+        let mut out = Vec::new();
+        for (i, _) in body.match_indices('@') {
+            // não pega e-mails (letra antes do @)
+            if body[..i].chars().next_back().is_some_and(|c| c.is_alphanumeric()) {
+                continue;
+            }
+            let rest = &body[i + 1..];
+            let end = rest.find(|c: char| !(c.is_ascii_alphanumeric())).unwrap_or(rest.len());
+            if end == 0 {
+                continue;
+            }
+            if let Some(u) = self.user_by_handle(&rest[..end]) {
+                out.push((i, i + 1 + end, u));
+            }
+        }
+        out
+    }
+
+    pub fn mentions_user(&self, body: &str, u: &UserId) -> bool {
+        self.mentions(body).iter().any(|(_, _, x)| x == u)
     }
 
     /// Calcula o estado a partir dos eventos de controle (em qualquer ordem).
@@ -405,6 +457,7 @@ impl GuildState {
             self.created = ts;
             self.members.insert(u, Member { user: u, nick: clip(nick, 32), avatar: vec![], roles: vec![], joined: ts });
             self.names.insert(u, clip(nick, 32));
+            self.assign_handle(u, nick);
             self.history.insert(u, vec![(ts, i64::MAX)]);
             self.devices.insert(e.device, u);
             self.codes.insert(e.device, code.clone());
@@ -583,6 +636,7 @@ impl GuildState {
                 }
                 self.members.insert(u, Member { user: u, nick: nick.clone(), avatar: vec![], roles: vec![], joined: ts });
                 self.names.insert(u, nick.clone());
+                self.assign_handle(u, &nick);
                 self.history.entry(u).or_default().push((ts, i64::MAX));
                 self.log(ts, u, format!("{nick} entrou"));
                 true
@@ -677,6 +731,28 @@ impl GuildState {
             Some(_) => MsgCheck::Ok,
         }
     }
+}
+
+/// Apelido → nome de usuário: minúsculas, sem acentos, sem espaços nem símbolos.
+pub fn slug(nick: &str) -> String {
+    let mut out = String::new();
+    for c in nick.to_lowercase().chars() {
+        let c = match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            c => c,
+        };
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        }
+    }
+    let out: String = out.chars().take(20).collect();
+    if out.is_empty() { "membro".into() } else { out }
 }
 
 fn clip(s: &str, n: usize) -> String {
@@ -1248,6 +1324,40 @@ mod tests {
         // outro aparelho não assina pelo cert alheio
         let other = SecretKey::generate();
         assert!(Signed::create(&other, &a.cert, genesis_ev.guild, 2, 2, Kind::Leave).is_err());
+    }
+
+    #[test]
+    fn nomes_de_usuario_e_mencoes() {
+        assert_eq!(slug("Luis Teste"), "luisteste");
+        assert_eq!(slug("João Ação!"), "joaoacao");
+        assert_eq!(slug("🔔🔔"), "membro");
+        let mut dono = Who::new("a");
+        let mut b = Who::new("b");
+        let mut c = Who::new("c");
+        let mut d = Who::new("d");
+        let genesis_ev = dono.ev([0; 32], 1, Kind::Genesis { name: "x".into(), nick: "Luis".into(), code: String::new() });
+        let g = genesis_ev.guild;
+        let inv: InviteId = new_id();
+        let evs = vec![
+            genesis_ev,
+            dono.ev(g, 2, Kind::Invite { id: inv, expires: 0, revoked: false }),
+            b.ev(g, 3, Kind::Join { invite: inv, nick: "Luis Teste".into(), code: String::new() }),
+            c.ev(g, 4, Kind::Join { invite: inv, nick: "luis".into(), code: String::new() }),
+            d.ev(g, 5, Kind::Join { invite: inv, nick: "Todos".into(), code: String::new() }),
+            // troca de apelido não muda o nome de usuário
+            b.ev(g, 6, Kind::Profile { nick: "Outro Nome".into(), avatar: vec![], code: String::new() }),
+        ];
+        let s = GuildState::build(g, evs);
+        assert_eq!(s.handle_of(&dono.user()), Some("luis"));
+        assert_eq!(s.handle_of(&b.user()), Some("luisteste"));
+        assert_eq!(s.handle_of(&c.user()), Some("luis2"));
+        assert_eq!(s.handle_of(&d.user()), Some("todos2"), "@todos é reservado");
+        let body = "oi @luisteste, e @luis! email@luis não conta. @LUIS2";
+        assert!(s.mentions_user(body, &b.user()));
+        assert!(s.mentions_user(body, &dono.user()));
+        assert!(s.mentions_user(body, &c.user()));
+        assert_eq!(s.mentions(body).len(), 3);
+        assert!(!s.mentions_user("só @luisteste", &dono.user()), "@luisteste não marca o @luis");
     }
 
     #[test]

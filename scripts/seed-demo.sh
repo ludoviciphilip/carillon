@@ -34,7 +34,7 @@ bot sininho "Sininho" sininho.log BOT_AVATAR="$A/sininho.png" BOT_IMAGE="$A/por-
 SIN_PID=${pids[-1]}
 sleep 10
 bot cabral "Cabral" cabral.log BOT_SILENT=1 BOT_AVATAR="$A/cabral.png" BOT_ADD="$(cat "$D/luis.code")" \
-  BOT_GUILD_JOIN="$GUILD" BOT_GUILD_SAY="Salve, galera!|Alguém joga hoje à noite?"
+  BOT_GUILD_JOIN="$GUILD" BOT_GUILD_SAY="Salve, galera!|@luis bora jogar hoje à noite?"
 CAB_PID=${pids[-1]}
 sleep 14
 bot marina "Marina" marina.log BOT_SILENT=1 BOT_AVATAR="$A/marina.png" BOT_ADD="$(cat "$D/luis.code")" \

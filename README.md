@@ -64,6 +64,8 @@ Os "servidores" do Discord, sem servidor nenhum:
 - Cargos com hierarquia (só se mexe em quem está abaixo), 12 permissões, @todos.
   Moderação: apagar mensagem, expulsar, banir (opcionalmente apagando as mensagens),
   desbanir, revogar convites. Registro de auditoria assinado.
+- Nome de usuário por guilda (`@luisteste`), calculado do registro (igual em todo PC, fixo
+  desde a entrada); menções usam ele.
 - Arquivos em canais: baixados de quem tiver (autor primeiro, depois outros membros).
 - Limite honesto: apagar/banir obriga clientes honestos; uma cópia modificada pode
   guardar o que quiser, só não consegue forjar eventos.

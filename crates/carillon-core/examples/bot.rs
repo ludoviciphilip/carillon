@@ -167,7 +167,7 @@ async fn main() -> anyhow::Result<()> {
                 let n = node.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(1200)).await;
-                    let who = n.guild(&guild).map(|s| s.name_of(&m.author)).unwrap_or_default();
+                    let who = n.guild(&guild).and_then(|s| s.handle_of(&m.author).map(str::to_string)).unwrap_or_default();
                     let _ = n.guild_send(&guild, &channel, &format!("Boa pergunta, @{who}! 🔔"), None);
                 });
             }
