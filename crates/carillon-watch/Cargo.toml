@@ -1,0 +1,16 @@
+[package]
+name = "carillon-watch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Assistir junto: player de YouTube sincronizado (H.264 + Opus, sem navegador)"
+
+[dependencies]
+anyhow = "1"
+openh264 = { version = "0.9", default-features = false, features = ["source"] }
+opus1 = "0.3"
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots"] }
+rustypipe = { version = "0.11", default-features = false, features = ["rustls-tls-webpki-roots"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "sync"] }
+tracing = "0.1"

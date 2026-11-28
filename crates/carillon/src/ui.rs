@@ -41,6 +41,7 @@ icons! {
     volume_x => "volume-x", screen_share => "screen-share", screen_off => "screen-share-off",
     maximize => "maximize-2", minimize => "minimize-2", monitor => "monitor", eye => "eye",
     video => "video", video_off => "video-off", volume_low => "volume-1",
+    clapperboard => "clapperboard", play => "play", pause => "pause", rotate_ccw => "rotate-ccw", rotate_cw => "rotate-cw",
 }
 
 pub fn icon<'a>(h: &svg::Handle, size: f32, color: Color) -> Svg<'a> {

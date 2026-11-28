@@ -8,6 +8,7 @@ mod ui;
 mod update;
 mod autostart;
 mod screen_ui;
+mod party_ui;
 mod tray;
 mod voice_ui;
 
@@ -129,6 +130,7 @@ struct Draft {
     close_action: String,
     autostart: bool,
     noise: bool,
+    echo: bool,
     ins: Vec<String>,
     outs: Vec<String>,
     /// Subformulário de segurança aberto.
@@ -215,10 +217,12 @@ enum Msg {
     G(guild_ui::GMsg),
     V(voice_ui::VMsg),
     S(screen_ui::SMsg),
+    P(party_ui::PMsg),
     DraftVoiceIn(String),
     DraftCamera(String),
     DraftVoiceOut(String),
     DraftNoise(bool),
+    DraftEcho(bool),
 }
 
 /// O que havia na área de transferência no Ctrl+V.
@@ -334,6 +338,7 @@ struct App {
     editing: Option<MsgId>,
     vc: voice_ui::VoiceUi,
     sc: screen_ui::ScreenUi,
+    pt: party_ui::PartyUi,
     upd: Option<update::State>,
     upd_manual: bool,
     toasts: Vec<Toast>,
@@ -362,6 +367,7 @@ fn node_worker() -> impl iced::futures::Stream<Item = Msg> {
 impl App {
     fn boot() -> (Self, Task<Msg>) {
         let mut app = App { focused: true, booted: Some(Instant::now()), ..Default::default() };
+        carillon_watch::init(carillon_core::Config::from_env().data_dir.join("youtube"));
         autostart::sync_version();
         let mut tasks = vec![];
         app.tray = tray::start();
@@ -448,6 +454,11 @@ impl App {
             iced::time::every(update::EVERY).map(|_| Msg::UpdCheck(false)),
             if self.vc.active() {
                 iced::time::every(Duration::from_millis(100)).map(|_| Msg::V(voice_ui::VMsg::Tick))
+            } else {
+                Subscription::none()
+            },
+            if self.pt.active() {
+                iced::time::every(Duration::from_millis(16)).map(|_| Msg::P(party_ui::PMsg::Tick))
             } else {
                 Subscription::none()
             },
@@ -668,6 +679,7 @@ impl App {
             voice_in: self.node.as_ref().and_then(|n| n.setting("voice.in")).filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_DEV.into()),
             voice_out: self.node.as_ref().and_then(|n| n.setting("voice.out")).filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_DEV.into()),
             noise: self.node.as_ref().is_none_or(|n| n.flag("voice.noise", true)),
+            echo: self.node.as_ref().is_none_or(|n| n.flag("voice.echo", true)),
             ins: std::iter::once(DEFAULT_DEV.to_string()).chain(carillon_voice::input_devices()).collect(),
             outs: std::iter::once(DEFAULT_DEV.to_string()).chain(carillon_voice::output_devices()).collect(),
             camera: self.node.as_ref().and_then(|n| n.setting("camera.dev")).filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_DEV.into()),
@@ -733,7 +745,7 @@ impl App {
                     ]);
                 }
                 if let Ok(v) = std::env::var("CARILLON_START_VIEW")
-                    && (v == "voice" || v == "voice-vol" || v.starts_with("screen") || v.starts_with("camera"))
+                    && (v == "voice" || v == "voice-vol" || v.starts_with("screen") || v.starts_with("camera") || v.starts_with("party"))
                     && let Some(s) = self.guilds.first().cloned()
                     && let Some(c) = s.channels.iter().find(|c| c.voice)
                 {
@@ -871,6 +883,7 @@ impl App {
                 Task::none()
             }
             Msg::S(m) => self.update_screen(m),
+            Msg::P(m) => self.update_party(m),
             Msg::DraftCamera(v) => {
                 if let Some(Modal::Settings(d)) = &mut self.modal {
                     d.camera = v;
@@ -886,6 +899,12 @@ impl App {
             Msg::DraftVoiceOut(v) => {
                 if let Some(Modal::Settings(d)) = &mut self.modal {
                     d.voice_out = v;
+                }
+                Task::none()
+            }
+            Msg::DraftEcho(v) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.echo = v;
                 }
                 Task::none()
             }
@@ -1144,6 +1163,10 @@ impl App {
                 }
                 if self.sc.choosing {
                     self.sc.choosing = false;
+                    return Task::none();
+                }
+                if self.pt.choosing {
+                    self.pt.choosing = false;
                     return Task::none();
                 }
                 if self.modal.is_some() {
@@ -1419,8 +1442,9 @@ impl App {
                 let _ = n.set_setting("voice.out", dev(&d.voice_out).as_deref());
                 let _ = n.set_setting("camera.dev", dev(&d.camera).as_deref());
                 let _ = n.set_flag("voice.noise", d.noise);
+                let _ = n.set_flag("voice.echo", d.echo);
                 if let Some(e) = &self.vc.engine {
-                    e.set_capture(carillon_voice::CaptureOpts { noise_suppression: d.noise, ..Default::default() });
+                    e.set_capture(carillon_voice::CaptureOpts { noise_suppression: d.noise, echo_cancel: d.echo, ..Default::default() });
                 }
                 let relay_changed = d.no_relay != n.no_relay();
                 if relay_changed {
@@ -1510,6 +1534,7 @@ impl App {
             Event::Account => self.reload_friends(),
             e @ (Event::Voice | Event::CallDeclined { .. }) => return self.on_voice_event(e),
             e @ Event::Screen => return self.on_screen_event(e),
+            e @ Event::Party => return self.on_party_event(e),
             e @ (Event::Guild { .. }
             | Event::GuildMessage { .. }
             | Event::GuildTyping { .. }
@@ -1536,7 +1561,7 @@ impl App {
             return self.splash();
         }
         if self.sc.fullscreen
-            && let Some(st) = self.stage()
+            && let Some(st) = self.stage().or_else(|| self.party_stage())
         {
             return st;
         }
@@ -1580,6 +1605,9 @@ impl App {
             layers = layers.push(c);
         }
         if let Some(c) = self.volume_card() {
+            layers = layers.push(c);
+        }
+        if let Some(c) = self.party_card() {
             layers = layers.push(c);
         }
         if let Some(c) = self.share_card() {
@@ -1826,7 +1854,7 @@ impl App {
     }
 
     fn main(&self) -> Element<'_, Msg> {
-        if let Some(st) = self.stage() {
+        if let Some(st) = self.stage().or_else(|| self.party_stage()) {
             return container(st).width(Length::Fill).height(Length::Fill).style(bg(MAIN)).into();
         }
         if self.sc.show_room
@@ -2738,6 +2766,19 @@ impl App {
                 .spacing(3)
                 .width(Length::Fill),
                 toggler(d.noise).on_toggle(Msg::DraftNoise).size(22),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+            row![
+                column![
+                    text("Cancelamento de eco").size(15).font(SEMIBOLD),
+                    text("Usando caixa de som em vez de fone? Tira do microfone o que sai dela, para os outros não se ouvirem de volta.")
+                        .size(12)
+                        .color(MUTED),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                toggler(d.echo).on_toggle(Msg::DraftEcho).size(22),
             ]
             .spacing(16)
             .align_y(Alignment::Center),

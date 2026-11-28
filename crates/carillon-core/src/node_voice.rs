@@ -180,6 +180,7 @@ impl Node {
         };
         self.voice_announce(old);
         self.screen_prune();
+        self.party_prune();
         self.emit(Event::Voice);
         Ok(())
     }
@@ -194,6 +195,7 @@ impl Node {
         if old.is_some() {
             self.voice_announce(old);
             self.screen_prune();
+            self.party_prune();
             self.emit(Event::Voice);
         }
     }
@@ -383,9 +385,12 @@ impl Node {
                 if !valid {
                     st = VoiceState::default();
                 }
+                let mine_room = self.voice_state().room;
+                let entered;
                 let changed = {
                     let mut m = self.inner.voice_peers.lock().unwrap();
                     let prev = m.get(&s.device).map(|(_, x)| x.clone());
+                    entered = st.room.is_some() && st.room == mine_room && prev.as_ref().and_then(|p| p.room) != st.room;
                     if st.room.is_none() {
                         m.remove(&s.device);
                     } else {
@@ -397,6 +402,9 @@ impl Node {
                 let mine = self.voice_state();
                 if mine.ring && st.room.is_some() && st.room == mine.room {
                     self.voice_stop_ringing();
+                }
+                if entered {
+                    self.party_greet(s);
                 }
                 if changed {
                     self.screen_prune();

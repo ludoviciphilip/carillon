@@ -168,6 +168,26 @@ Os "servidores" do Discord, sem servidor nenhum:
 - Câmera e tela são transmissões separadas (dá para ter as duas ao mesmo tempo) e versões
   antigas simplesmente ignoram a câmera.
 
+## Cancelamento de eco e assistir junto (fase 6)
+
+![](docs/assistir-junto.png)
+
+- **Cancelamento de eco**: quem usa caixa de som em vez de fone não devolve mais a voz dos
+  outros. É o AEC3 do WebRTC portado para Rust puro ([sonora](https://github.com/dignifiedquire/sonora)):
+  recebe o que vai sair na caixa (vozes, som da tela e do vídeo) e tira isso do microfone,
+  estimando o atraso sozinho. Num teste com o som saindo por um dispositivo e voltando pelo
+  microfone, o eco caiu 38 dB. Ligado por padrão (Configurações › Voz e áudio).
+- **Assistir junto (YouTube)**: botão "Vídeo" no painel de voz → cole o link. **Cada um baixa e
+  toca o vídeo no próprio PC** (até 1080p, nada passa pela conexão dos amigos); a sala só
+  combina qual vídeo, tocando/pausado e em que ponto. Qualquer um pode pausar, pular ±10 s ou
+  arrastar a barra, e vale para todos; quem chega depois entra no ponto certo.
+  - Sem navegador embutido: o [RustyPipe](https://codeberg.org/ThetaDev/rustypipe) acha as
+    faixas (DASH), o vídeo H.264 é decodificado pelo mesmo OpenH264 da tela e o áudio Opus
+    entra no mixer da voz (com volume próprio, e o cancelamento de eco também tira o som do
+    vídeo do microfone).
+  - Protocolo: `Wire::Party { room, rev, by, video }`; vale a maior revisão (desempate pela
+    conta), a posição é corrigida por metade do RTT.
+
 ## Atualização automática
 
 Ao abrir (e a cada 6 h) o app baixa `releases/latest/download/latest.json` e

@@ -27,7 +27,7 @@ use ringbuf::{
 };
 
 pub use dsp::{CaptureOpts, FRAME, PeerKey, RATE};
-use dsp::{Capture, Mixer, Resampler};
+use dsp::{Aec, Capture, Mixer, Resampler};
 
 /// De onde vem o som.
 #[derive(Debug, Clone)]
@@ -130,6 +130,17 @@ impl Engine {
         if !self.sh.deafened.load(Ordering::Relaxed) {
             self.sh.mixer.lock().push(peer, packet);
         }
+    }
+
+    /// Som pronto (PCM 48 kHz mono) de uma fonte contínua, como o vídeo do "assistir junto".
+    pub fn push_pcm(&self, key: PeerKey, samples: &[f32]) {
+        if !self.sh.deafened.load(Ordering::Relaxed) {
+            self.sh.mixer.lock().push_pcm(key, samples);
+        }
+    }
+
+    pub fn clear_pcm(&self, key: &PeerKey) {
+        self.sh.mixer.lock().clear_pcm(key);
     }
 
     pub fn remove_peer(&self, peer: &PeerKey) {
@@ -352,6 +363,8 @@ fn run(sh: Arc<Shared>, cfg: Config, mut send: Sender, ready: &std::sync::mpsc::
     let _ = ready.send(Ok(()));
 
     let mut cap = Capture::new(*sh.opts.lock());
+    // eco só existe com microfone e caixa de verdade
+    let mut aec = (mic.is_some() && spk.is_some()).then(Aec::new);
     let mut buf48 = Vec::with_capacity(FRAME * 4);
     let mut raw = Vec::with_capacity(FRAME * 4);
     let mut mixbuf = vec![0f32; FRAME];
@@ -383,7 +396,18 @@ fn run(sh: Arc<Shared>, cfg: Config, mut send: Sender, ready: &std::sync::mpsc::
             }
         }
         if !buf48.is_empty() {
-            cap.feed(&buf48, muted || deaf, &mut send);
+            match &mut aec {
+                Some(a) if cap.opts.echo_cancel => {
+                    let clean = a.capture(&buf48);
+                    cap.feed(clean, muted || deaf, &mut send);
+                }
+                Some(a) => {
+                    // desligado: mantém o AEC alimentado para religar sem reaprender
+                    let _ = a.capture(&buf48);
+                    cap.feed(&buf48, muted || deaf, &mut send);
+                }
+                None => cap.feed(&buf48, muted || deaf, &mut send),
+            }
             let mut l = sh.levels.lock();
             l.mic = ((cap.level_db + 60.0) / 60.0).clamp(0.0, 1.0);
             l.me_speaking = cap.speaking;
@@ -395,6 +419,14 @@ fn run(sh: Arc<Shared>, cfg: Config, mut send: Sender, ready: &std::sync::mpsc::
             Some((prod, rs, target)) => {
                 while prod.occupied_len() < *target {
                     sh.mixer.lock().mix(&mut mixbuf);
+                    if let Some(a) = &mut aec {
+                        if deaf {
+                            a.render(&[0.0; FRAME]);
+                        } else {
+                            let v: Vec<f32> = mixbuf.iter().map(|s| s * vol).collect();
+                            a.render(&v);
+                        }
+                    }
                     outbuf.clear();
                     rs.process(&mixbuf, &mut outbuf);
                     for s in &outbuf {

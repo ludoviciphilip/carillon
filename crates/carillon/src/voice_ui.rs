@@ -133,11 +133,12 @@ impl App {
             _ => Output::Device(n.setting("voice.out").filter(|s| !s.is_empty())),
         };
         let noise = n.flag("voice.noise", true);
+        let echo = n.flag("voice.echo", true);
         let synthetic = matches!(input, Input::Samples(_));
         let cfg = carillon_voice::Config {
             input,
             output,
-            capture: CaptureOpts { noise_suppression: noise && !synthetic, ..Default::default() },
+            capture: CaptureOpts { noise_suppression: noise && !synthetic, echo_cancel: echo, ..Default::default() },
             volume: 1.0,
         };
         let n2 = n.clone();
@@ -173,6 +174,7 @@ impl App {
     pub(crate) fn voice_hangup(&mut self) {
         self.stop_sharing();
         self.stop_cameras();
+        self.party_hangup();
         self.sc.show_room = false;
         if let Some(n) = &self.node {
             let _ = n.screen_watch(None);
@@ -282,6 +284,14 @@ impl App {
                             return self.update_screen(crate::screen_ui::SMsg::Open);
                         }
                     }
+                }
+                if !self.vc.shot_screen
+                    && std::env::var("CARILLON_START_VIEW").as_deref() == Ok("party-pick")
+                    && n.voice_state().room.is_some()
+                {
+                    self.vc.shot_screen = true;
+                    self.pt.link = "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into();
+                    return self.update_party(crate::party_ui::PMsg::Open);
                 }
                 // capturas da câmera: abre a sala e liga a minha (fonte de teste)
                 if !self.vc.shot_screen
@@ -571,6 +581,14 @@ impl App {
                     .spacing(10)
                     .align_y(Alignment::Center),
                     row![
+                        {
+                            let waiting = !self.pt.joined && self.node.as_ref().is_some_and(|n| n.party().is_some());
+                            if waiting {
+                                wide(&ICONS.play, "Entrar", true, Msg::P(crate::party_ui::PMsg::Join))
+                            } else {
+                                wide(&ICONS.clapperboard, "Vídeo", self.pt.joined, Msg::P(crate::party_ui::PMsg::Open))
+                            }
+                        },
                         wide(if cam { &ICONS.video } else { &ICONS.video_off }, "Câmera", cam, Msg::S(crate::screen_ui::SMsg::Camera)),
                         wide(
                             if sharing { &ICONS.screen_off } else { &ICONS.screen_share },
@@ -725,6 +743,10 @@ impl App {
                     avs,
                     text(status).size(13).color(if self.vc.ring_out.is_some() { ACCENT } else { GOOD }),
                     live_row,
+                    match self.party_banner() {
+                        Some(b) => b,
+                        None => space().into(),
+                    },
                     row![
                         round(if st.muted || st.deaf { &ICONS.mic_off } else { &ICONS.mic }, if st.muted || st.deaf { BAD } else { TEXT }, VMsg::Mute, false),
                         round(if st.deaf { &ICONS.headphone_off } else { &ICONS.headphones }, if st.deaf { BAD } else { TEXT }, VMsg::Deaf, false),
@@ -736,6 +758,10 @@ impl App {
                                 .on_press(Msg::S(crate::screen_ui::SMsg::Camera))
                         },
                         share_btn,
+                        button(container(icon(&ICONS.clapperboard, 20.0, TEXT)).center(44))
+                            .padding(0)
+                            .style(btn_secondary)
+                            .on_press(Msg::P(crate::party_ui::PMsg::Open)),
                         round(&ICONS.phone_off, TEXT, VMsg::Leave, true),
                     ]
                     .spacing(12)

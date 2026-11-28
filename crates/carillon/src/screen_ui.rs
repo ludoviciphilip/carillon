@@ -906,6 +906,7 @@ impl App {
                     round(if st.deaf { &ICONS.headphone_off } else { &ICONS.headphones }, if st.deaf { BAD } else { TEXT }, Msg::V(crate::voice_ui::VMsg::Deaf), false, "Ensurdecer"),
                     round(if cam { &ICONS.video } else { &ICONS.video_off }, if cam { GOOD } else { TEXT }, Msg::S(SMsg::Camera), false, "Câmera"),
                     round(if sharing { &ICONS.screen_off } else { &ICONS.screen_share }, if sharing { BAD } else { TEXT }, Msg::S(if sharing { SMsg::Stop } else { SMsg::Open }), false, "Compartilhar tela"),
+                    round(&ICONS.clapperboard, TEXT, Msg::P(crate::party_ui::PMsg::Open), false, "Assistir junto (YouTube)"),
                     round(&ICONS.phone_off, TEXT, Msg::V(crate::voice_ui::VMsg::Leave), true, "Sair da sala"),
                 ]
                 .spacing(12),
@@ -924,6 +925,10 @@ impl App {
             .padding([14, 0])
             .into()
         };
-        column![header, body, controls].into()
+        let banner: Element<_> = match self.party_banner() {
+            Some(b) => container(b).padding(iced::Padding { left: 18.0, right: 18.0, top: 12.0, bottom: 0.0 }).into(),
+            None => space().into(),
+        };
+        column![header, banner, body, controls].into()
     }
 }

@@ -95,6 +95,8 @@ pub enum Wire {
     CameraLive { room: crate::node::Room, info: Option<crate::node::ScreenInfo> },
     CameraWatch { room: crate::node::Room, on: bool },
     CameraKey,
+    // ----- assistir junto -----
+    Party { room: crate::node::Room, rev: u64, by: [u8; 32], video: Option<crate::node::PartyVideo> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

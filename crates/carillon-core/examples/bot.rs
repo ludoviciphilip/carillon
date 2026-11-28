@@ -16,6 +16,8 @@
 //! Tela: `BOT_SCREEN=1` transmite um padrão de teste 1080p depois de entrar na sala;
 //! `BOT_WATCH=1` assiste a primeira transmissão que aparecer e conta os quadros.
 //! Câmera: `BOT_CAMERA=1` liga uma câmera de teste (rosto sintético) ao entrar na sala.
+//! Assistir junto: `BOT_PARTY=<id do YouTube>` coloca o vídeo para a sala ao entrar
+//! (`BOT_PARTY_TITLE`, `BOT_PARTY_MS` = duração).
 
 use std::time::Duration;
 
@@ -269,6 +271,33 @@ async fn main() -> anyhow::Result<()> {
                     if want_camera && camera.is_none() {
                         camera = Some(camera_share(&node));
                     }
+                    if let Ok(id) = std::env::var("BOT_PARTY")
+                        && node.party().is_none()
+                    {
+                        let n = node.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            let v = carillon_core::PartyVideo {
+                                id,
+                                title: std::env::var("BOT_PARTY_TITLE").unwrap_or_else(|_| "Vídeo de teste".into()),
+                                duration_ms: std::env::var("BOT_PARTY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(213_000),
+                                playing: true,
+                                pos_ms: 30_000,
+                            };
+                            eprintln!("assistir junto: {:?}", n.party_set(Some(v.clone())));
+                            if std::env::var("BOT_PARTY_SCRIPT").is_ok() {
+                                tokio::time::sleep(Duration::from_secs(10)).await;
+                                let mut p = v.clone();
+                                p.playing = false;
+                                p.pos_ms = 40_000;
+                                eprintln!("assistir junto: pausa em 40 s {:?}", n.party_set(Some(p.clone())));
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                p.playing = true;
+                                p.pos_ms = 100_000;
+                                eprintln!("assistir junto: toca de 100 s {:?}", n.party_set(Some(p)));
+                            }
+                        });
+                    }
                 }
             }
             Event::Guild { id } => {
@@ -316,6 +345,33 @@ async fn main() -> anyhow::Result<()> {
                     if want_camera && camera.is_none() {
                         camera = Some(camera_share(&node));
                     }
+                    if let Ok(id) = std::env::var("BOT_PARTY")
+                        && node.party().is_none()
+                    {
+                        let n = node.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            let v = carillon_core::PartyVideo {
+                                id,
+                                title: std::env::var("BOT_PARTY_TITLE").unwrap_or_else(|_| "Vídeo de teste".into()),
+                                duration_ms: std::env::var("BOT_PARTY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(213_000),
+                                playing: true,
+                                pos_ms: 30_000,
+                            };
+                            eprintln!("assistir junto: {:?}", n.party_set(Some(v.clone())));
+                            if std::env::var("BOT_PARTY_SCRIPT").is_ok() {
+                                tokio::time::sleep(Duration::from_secs(10)).await;
+                                let mut p = v.clone();
+                                p.playing = false;
+                                p.pos_ms = 40_000;
+                                eprintln!("assistir junto: pausa em 40 s {:?}", n.party_set(Some(p.clone())));
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                p.playing = true;
+                                p.pos_ms = 100_000;
+                                eprintln!("assistir junto: toca de 100 s {:?}", n.party_set(Some(p)));
+                            }
+                        });
+                    }
                 }
             }
             Event::Screen if want_watch && viewer.is_none() => {
@@ -360,6 +416,33 @@ async fn main() -> anyhow::Result<()> {
                     }
                     if want_camera && camera.is_none() {
                         camera = Some(camera_share(&node));
+                    }
+                    if let Ok(id) = std::env::var("BOT_PARTY")
+                        && node.party().is_none()
+                    {
+                        let n = node.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            let v = carillon_core::PartyVideo {
+                                id,
+                                title: std::env::var("BOT_PARTY_TITLE").unwrap_or_else(|_| "Vídeo de teste".into()),
+                                duration_ms: std::env::var("BOT_PARTY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(213_000),
+                                playing: true,
+                                pos_ms: 30_000,
+                            };
+                            eprintln!("assistir junto: {:?}", n.party_set(Some(v.clone())));
+                            if std::env::var("BOT_PARTY_SCRIPT").is_ok() {
+                                tokio::time::sleep(Duration::from_secs(10)).await;
+                                let mut p = v.clone();
+                                p.playing = false;
+                                p.pos_ms = 40_000;
+                                eprintln!("assistir junto: pausa em 40 s {:?}", n.party_set(Some(p.clone())));
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                                p.playing = true;
+                                p.pos_ms = 100_000;
+                                eprintln!("assistir junto: toca de 100 s {:?}", n.party_set(Some(p)));
+                            }
+                        });
                     }
                 }
             }

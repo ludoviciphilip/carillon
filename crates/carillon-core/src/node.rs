@@ -41,7 +41,10 @@ mod node_voice;
 pub use node_voice::{Participant, Room, VoiceSink, VoiceState};
 #[path = "node_screen.rs"]
 mod node_screen;
+#[path = "node_party.rs"]
+mod node_party;
 pub use node_screen::{Live, MediaKind, ScreenInfo, ScreenSink, SendReport};
+pub use node_party::{Party, PartyVideo};
 
 /// Imagens até este tamanho são baixadas sozinhas para aparecer no chat.
 pub const AUTO_DOWNLOAD_IMAGE: u64 = 12 * 1024 * 1024;
@@ -105,6 +108,8 @@ pub enum Event {
     CallDeclined { user: UserId },
     /// Alguém começou/parou de transmitir a tela, entrou/saiu da plateia...
     Screen,
+    /// Mudou o que está passando no "assistir junto" da minha sala.
+    Party,
 }
 
 #[derive(Clone)]
@@ -137,6 +142,7 @@ struct Inner {
     voice_peers: Mutex<HashMap<DeviceId, (UserId, VoiceState)>>,
     voice_sink: Mutex<Option<VoiceSink>>,
     media: Mutex<node_screen::Media>,
+    party: Mutex<node_party::PartyStore>,
     /// Para tarefas disparadas de threads fora do tokio (codificador de tela).
     rt: tokio::runtime::Handle,
     store: Store,
@@ -258,6 +264,7 @@ impl Node {
                 voice_peers: Default::default(),
                 voice_sink: Default::default(),
                 media: Default::default(),
+                party: Default::default(),
                 rt: tokio::runtime::Handle::current(),
                 store,
                 cfg,
@@ -1350,6 +1357,7 @@ impl Node {
             | Wire::CameraLive { .. }
             | Wire::CameraWatch { .. }
             | Wire::CameraKey) => self.handle_screen(w, s),
+            w @ Wire::Party { .. } => self.handle_party(w, s),
             Wire::CloneWarning => {
                 self.emit(Event::Security(
                     "Um amigo viu duas cópias deste aparelho online ao mesmo tempo. Se você não abriu o Carillon em outro PC com um backup, alguém pode ter copiado sua conta: use \"Revogar outros aparelhos\" nas Configurações.".into(),

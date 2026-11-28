@@ -29,24 +29,80 @@ pub struct CaptureOpts {
     pub bitrate: u32,
     /// Música/jogo/vídeo (som da tela) em vez de voz.
     pub music: bool,
+    /// Cancelamento de eco (tira do microfone o que sai da caixa de som).
+    pub echo_cancel: bool,
 }
 
 impl Default for CaptureOpts {
     fn default() -> Self {
-        CaptureOpts { noise_suppression: true, gain: 1.0, gate_db: -50.0, bitrate: 32_000, music: false }
+        CaptureOpts { noise_suppression: true, gain: 1.0, gate_db: -50.0, bitrate: 32_000, music: false, echo_cancel: true }
     }
 }
 
 impl CaptureOpts {
     /// Som da tela: sem supressão de ruído, 64 kbps, só corta silêncio de verdade.
     pub fn screen_audio() -> Self {
-        CaptureOpts { noise_suppression: false, gain: 1.0, gate_db: -65.0, bitrate: 64_000, music: true }
+        CaptureOpts { noise_suppression: false, gain: 1.0, gate_db: -65.0, bitrate: 64_000, music: true, echo_cancel: false }
     }
 }
 
 fn rms_db(x: &[f32]) -> f32 {
     let e = x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32;
     10.0 * (e.max(1e-12)).log10()
+}
+
+/// Cancelamento de eco acústico (AEC3 do WebRTC, em Rust puro: `sonora`).
+///
+/// `render` recebe o que vai sair na caixa de som (antes de tocar); `capture` limpa o
+/// microfone em blocos de 10 ms. O atraso entre os dois é estimado sozinho.
+pub struct Aec {
+    apm: sonora::AudioProcessing,
+    far: Vec<f32>,
+    near: Vec<f32>,
+    out: Vec<f32>,
+    scratch: Vec<f32>,
+}
+
+impl Default for Aec {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Aec {
+    pub fn new() -> Self {
+        let sc = sonora::StreamConfig::new(RATE, 1);
+        let apm = sonora::AudioProcessing::builder()
+            .config(sonora::Config { echo_canceller: Some(sonora::config::EchoCanceller::default()), ..Default::default() })
+            .capture_config(sc)
+            .render_config(sc)
+            .build();
+        Aec { apm, far: Vec::new(), near: Vec::new(), out: Vec::new(), scratch: vec![0.0; DN] }
+    }
+
+    /// O que vai tocar (48 kHz mono).
+    pub fn render(&mut self, s: &[f32]) {
+        self.far.extend_from_slice(s);
+        while self.far.len() >= DN {
+            let chunk: Vec<f32> = self.far.drain(..DN).collect();
+            let _ = self.apm.process_render_f32(&[&chunk], &mut [&mut self.scratch]);
+        }
+    }
+
+    /// Microfone → microfone sem eco (devolve só blocos completos; o resto espera).
+    pub fn capture(&mut self, s: &[f32]) -> &[f32] {
+        self.near.extend_from_slice(s);
+        self.out.clear();
+        let mut o = vec![0f32; DN];
+        while self.near.len() >= DN {
+            let chunk: Vec<f32> = self.near.drain(..DN).collect();
+            match self.apm.process_capture_f32(&[&chunk], &mut [&mut o]) {
+                Ok(()) => self.out.extend_from_slice(&o),
+                Err(_) => self.out.extend_from_slice(&chunk),
+            }
+        }
+        &self.out
+    }
 }
 
 /// Microfone → pacotes.
@@ -238,6 +294,8 @@ pub struct Mixer {
     peers: HashMap<PeerKey, Peer>,
     /// Volume escolhido para cada pessoa (sobrevive a ela sair e voltar).
     vols: HashMap<PeerKey, f32>,
+    /// Som pronto (PCM) que não vem de pacotes: o vídeo do "assistir junto".
+    streams: HashMap<PeerKey, std::collections::VecDeque<f32>>,
     scratch: Vec<f32>,
 }
 
@@ -249,7 +307,7 @@ impl Default for Mixer {
 
 impl Mixer {
     pub fn new() -> Self {
-        Mixer { peers: HashMap::new(), vols: HashMap::new(), scratch: vec![0.0; FRAME] }
+        Mixer { peers: HashMap::new(), vols: HashMap::new(), streams: HashMap::new(), scratch: vec![0.0; FRAME] }
     }
 
     pub fn push(&mut self, peer: PeerKey, packet: &[u8]) {
@@ -278,6 +336,26 @@ impl Mixer {
 
     pub fn remove(&mut self, peer: &PeerKey) {
         self.peers.remove(peer);
+        self.streams.remove(peer);
+    }
+
+    /// Acrescenta PCM (48 kHz mono) a uma fonte contínua (no máximo 1 s na fila).
+    pub fn push_pcm(&mut self, key: PeerKey, s: &[f32]) {
+        let q = self.streams.entry(key).or_default();
+        q.extend(s.iter().copied());
+        let excess = q.len().saturating_sub(RATE as usize);
+        q.drain(..excess);
+    }
+
+    pub fn clear_pcm(&mut self, key: &PeerKey) {
+        if let Some(q) = self.streams.get_mut(key) {
+            q.clear();
+        }
+    }
+
+    /// Quanto som (ms) ainda está na fila dessa fonte.
+    pub fn pcm_queued_ms(&self, key: &PeerKey) -> u32 {
+        self.streams.get(key).map_or(0, |q| (q.len() * 1000 / RATE as usize) as u32)
     }
 
     /// Mistura 20 ms de todos. Pessoas sem pacote há muito tempo somem.
@@ -287,6 +365,15 @@ impl Mixer {
             if p.pull(&mut self.scratch) {
                 for (o, s) in out.iter_mut().zip(&self.scratch) {
                     *o += s;
+                }
+            }
+        }
+        for (k, q) in self.streams.iter_mut() {
+            let v = self.vols.get(k).copied().unwrap_or(1.0);
+            for o in out.iter_mut() {
+                match q.pop_front() {
+                    Some(s) => *o += s * v,
+                    None => break,
                 }
             }
         }
@@ -480,5 +567,38 @@ mod tests {
         assert!(full > 1.0 && half < full * 0.4 && half > full * 0.1, "{full} {half}");
         assert!(zero < 1e-6, "volume 0 cala");
         assert_eq!(speaking, 1, "mas o anel de quem fala continua");
+    }
+
+    #[test]
+    fn cancela_o_eco_e_deixa_a_minha_voz() {
+        let secs = 14;
+        let n = RATE as usize * secs;
+        let far = voice_like(n, 0);
+        let mut me = voice_like(n, 77_777);
+        // a minha voz só nos últimos 3 s, com o amigo calado
+        for (i, v) in me.iter_mut().enumerate() {
+            if i < 11 * RATE as usize {
+                *v = 0.0;
+            }
+        }
+        let farq: Vec<f32> = far.iter().enumerate().map(|(i, v)| if i >= 11 * RATE as usize { 0.0 } else { *v }).collect();
+        // sala: 60 ms de atraso + reflexões
+        let delay = 48 * 60;
+        let taps = [(0usize, 0.5f32), (48 * 7, -0.2), (48 * 19, 0.12), (48 * 33, -0.06)];
+        let mic: Vec<f32> = (0..n)
+            .map(|i| taps.iter().map(|(k, g)| if i >= delay + k { g * farq[i - delay - k] } else { 0.0 }).sum::<f32>() + me[i] * 0.5)
+            .collect();
+        let mut aec = Aec::new();
+        let mut out = Vec::new();
+        for f in 0..n / FRAME {
+            aec.render(&farq[f * FRAME..(f + 1) * FRAME]);
+            out.extend_from_slice(aec.capture(&mic[f * FRAME..(f + 1) * FRAME]));
+        }
+        let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+        let r = |a: usize, b: usize| a * RATE as usize..b * RATE as usize;
+        let echo_db = 20.0 * (rms(&out[r(6, 11)]) / rms(&mic[r(6, 11)])).log10();
+        let me_db = 20.0 * (rms(&out[r(12, 14)]) / rms(&mic[r(12, 14)])).log10();
+        assert!(echo_db < -25.0, "eco caiu só {echo_db:.1} dB");
+        assert!(me_db > -3.0, "a minha voz caiu {me_db:.1} dB");
     }
 }
