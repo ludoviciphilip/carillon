@@ -360,7 +360,7 @@ impl AccountFlow {
             container(ui::logo(72.0)).center_x(Length::Fill),
             column![
                 text("Bem-vindo ao Carillon").size(26).font(BOLD),
-                text("Conversas, arquivos e (em breve) voz, direto entre PCs. Sem servidor central e sem senha: sua conta é uma chave que só você tem.")
+                text("Conversas, chamadas de voz e arquivos, direto entre PCs. Sem servidor central e sem senha: sua conta é uma chave que só você tem.")
                     .size(14)
                     .color(MUTED)
                     .align_x(alignment::Horizontal::Center),

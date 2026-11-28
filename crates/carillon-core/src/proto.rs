@@ -80,6 +80,10 @@ pub enum Wire {
     JoinRequest { guild: GuildId, invite: InviteId },
     JoinReply { guild: GuildId, ok: bool, reason: String },
     GuildTyping { guild: GuildId, channel: ChannelId },
+    // ----- voz -----
+    /// Meu estado de voz (sala, mudo, surdo, tocando).
+    Voice(crate::node::VoiceState),
+    CallDecline { room: crate::node::Room },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

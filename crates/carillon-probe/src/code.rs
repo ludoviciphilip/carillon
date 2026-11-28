@@ -173,9 +173,10 @@ mod tests {
         let back = Invite::decode(&code.to_lowercase()).unwrap();
         assert_eq!(back.addr, addr);
         assert_eq!(back.nick, "Luís");
-        let mut bad = code.clone();
-        bad.pop();
-        bad.push(if code.ends_with('0') { '1' } else { '0' });
-        assert!(Invite::decode(&bad).is_err());
+        // troca um caractere do meio (o último pode cair só nos bits de enchimento)
+        let mut bad: Vec<char> = code.chars().collect();
+        let i = bad.len() / 2;
+        bad[i] = if bad[i] == '0' { '1' } else { '0' };
+        assert!(Invite::decode(&bad.into_iter().collect::<String>()).is_err());
     }
 }

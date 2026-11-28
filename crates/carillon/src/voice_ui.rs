@@ -1,0 +1,515 @@
+//! Voz na interface: entrar/sair de salas, chamada direta (tocando, atender,
+//! recusar), mudo/surdo, quem está falando, painel de conexão.
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use carillon_core::{EndpointId, Event, Participant, Room};
+use carillon_voice::{CaptureOpts, Engine, Input, Levels, Output, chime};
+use iced::{
+    Alignment, Element, Length, Task,
+    widget::{button, column, container, row, space, text, tooltip},
+};
+
+use crate::{
+    App, Msg,
+    style::*,
+    ui::{ICONS, MEDIUM, SEMIBOLD, avatar, icon},
+};
+
+#[derive(Debug, Clone)]
+pub enum VMsg {
+    Join(Room),
+    /// Ligar para um amigo.
+    Call(EndpointId),
+    Accept(Room),
+    Decline(Room),
+    Leave,
+    Mute,
+    Deaf,
+    Tick,
+}
+
+#[derive(Default)]
+pub struct VoiceUi {
+    pub engine: Option<Engine>,
+    pub levels: Levels,
+    /// Minha chamada direta tocando do outro lado desde...
+    ring_out: Option<Instant>,
+    last_chime: Option<Instant>,
+    pub since: Option<Instant>,
+    /// A chamada direta chegou a ter os dois (para saber quando o outro desligou).
+    dm_connected: bool,
+    pub ringing: Vec<(EndpointId, Room)>,
+}
+
+impl VoiceUi {
+    pub fn active(&self) -> bool {
+        self.engine.is_some() || !self.ringing.is_empty() || self.ring_out.is_some()
+    }
+}
+
+/// "Fala" sintética para testes/robôs: sílabas com pausas.
+pub fn test_voice() -> Vec<f32> {
+    let r = carillon_voice::RATE as usize;
+    (0..r * 3)
+        .map(|i| {
+            let t = i as f32 / r as f32;
+            let syl = (t * 3.3).fract();
+            let env = if syl < 0.55 { (syl / 0.55 * std::f32::consts::PI).sin() } else { 0.0 };
+            let f0 = 130.0 + 25.0 * (t * 1.7).sin();
+            env * (1..7).map(|h| (0.32 / h as f32) * (std::f32::consts::TAU * f0 * h as f32 * t).sin()).sum::<f32>()
+        })
+        .collect()
+}
+
+impl App {
+    fn me_id(&self) -> Option<EndpointId> {
+        self.node.as_ref().and_then(|n| n.user_id())
+    }
+
+    pub(crate) fn speaking(&self, u: &EndpointId) -> bool {
+        if Some(*u) == self.me_id() {
+            return self.vc.levels.me_speaking;
+        }
+        self.vc.levels.speaking.iter().any(|k| k == u.as_bytes())
+    }
+
+    fn ensure_engine(&mut self) -> Result<(), String> {
+        if self.vc.engine.is_some() {
+            return Ok(());
+        }
+        let Some(n) = self.node.clone() else { return Err("sem nó".into()) };
+        let input = match std::env::var("CARILLON_VOICE_INPUT").as_deref() {
+            Ok("silence") => Input::Silence,
+            Ok("tone") => Input::Samples(Arc::new(test_voice())),
+            _ => Input::Device(n.setting("voice.in").filter(|s| !s.is_empty())),
+        };
+        let output = match std::env::var("CARILLON_VOICE_OUTPUT").as_deref() {
+            Ok("null") => Output::Null { record: false },
+            _ => Output::Device(n.setting("voice.out").filter(|s| !s.is_empty())),
+        };
+        let noise = n.flag("voice.noise", true);
+        let synthetic = matches!(input, Input::Samples(_));
+        let cfg = carillon_voice::Config {
+            input,
+            output,
+            capture: CaptureOpts { noise_suppression: noise && !synthetic, ..Default::default() },
+            volume: 1.0,
+        };
+        let n2 = n.clone();
+        let engine = Engine::start(cfg, move |p| n2.voice_send(&p)).map_err(|e| format!("{e:#}"))?;
+        let e2 = engine.clone();
+        n.set_voice_sink(Some(Arc::new(move |u: EndpointId, p: &[u8]| e2.push(*u.as_bytes(), p))));
+        let st = n.voice_state();
+        engine.set_muted(st.muted || st.deaf);
+        engine.set_deafened(st.deaf);
+        self.vc.engine = Some(engine);
+        Ok(())
+    }
+
+    fn stop_engine(&mut self) {
+        if let Some(e) = self.vc.engine.take() {
+            e.stop();
+        }
+        if let Some(n) = &self.node {
+            n.set_voice_sink(None);
+        }
+        self.vc.levels = Levels::default();
+    }
+
+    fn chime(&self, k: chime::Kind, vol: f32) {
+        if std::env::var("CARILLON_VOICE_OUTPUT").as_deref() == Ok("null") {
+            return;
+        }
+        let dev = self.node.as_ref().and_then(|n| n.setting("voice.out")).filter(|s| !s.is_empty());
+        chime::play(k, dev, vol);
+    }
+
+    /// Sai da sala (se estiver) sem tocar som.
+    pub(crate) fn voice_hangup(&mut self) {
+        if let Some(n) = &self.node {
+            n.voice_leave();
+        }
+        self.stop_engine();
+        self.vc.ring_out = None;
+        self.vc.since = None;
+        self.vc.dm_connected = false;
+    }
+
+    pub(crate) fn update_voice(&mut self, m: VMsg) -> Task<Msg> {
+        let Some(n) = self.node.clone() else { return Task::none() };
+        match m {
+            VMsg::Call(friend) => {
+                if !n.is_online(&friend) {
+                    let nick = self.nick_of(&friend);
+                    self.toast(format!("{nick} está offline agora."));
+                    return Task::none();
+                }
+                if let Some(me) = n.user_id() {
+                    return self.update_voice(VMsg::Join(Room::dm(&me, &friend)));
+                }
+            }
+            VMsg::Join(room) | VMsg::Accept(room) => {
+                if n.voice_state().room == Some(room) {
+                    return Task::none();
+                }
+                if n.voice_state().room.is_some() {
+                    self.voice_hangup();
+                }
+                if let Err(e) = self.ensure_engine() {
+                    self.toast(format!("Não consegui abrir o áudio: {e}"));
+                    return Task::none();
+                }
+                if let Err(e) = n.voice_join(room) {
+                    self.stop_engine();
+                    self.toast(format!("{e:#}"));
+                    return Task::none();
+                }
+                self.vc.since = Some(Instant::now());
+                self.vc.dm_connected = false;
+                let answering = n.voice_participants(&room).len() > 1;
+                self.vc.ring_out = (matches!(room, Room::Dm(..)) && !answering).then(Instant::now);
+                self.vc.ringing.retain(|(_, r)| *r != room);
+                self.vc.last_chime = None;
+                if self.vc.ring_out.is_none() {
+                    self.chime(chime::Kind::Join, 0.6);
+                }
+            }
+            VMsg::Decline(room) => {
+                n.voice_decline(&room);
+                self.vc.ringing.retain(|(_, r)| *r != room);
+            }
+            VMsg::Leave => {
+                let was = n.voice_state().room.is_some();
+                self.voice_hangup();
+                if was {
+                    self.chime(chime::Kind::Leave, 0.6);
+                }
+            }
+            VMsg::Mute => {
+                let st = n.voice_state();
+                // tirar o mudo também tira o surdo (como no Discord)
+                let (muted, deaf) = if st.muted || st.deaf { (false, false) } else { (true, false) };
+                n.voice_set_flags(muted, deaf);
+                if let Some(e) = &self.vc.engine {
+                    e.set_muted(muted || deaf);
+                    e.set_deafened(deaf);
+                }
+            }
+            VMsg::Deaf => {
+                let st = n.voice_state();
+                let deaf = !st.deaf;
+                n.voice_set_flags(deaf || (st.muted && !st.deaf), deaf);
+                if let Some(e) = &self.vc.engine {
+                    e.set_muted(deaf || st.muted);
+                    e.set_deafened(deaf);
+                }
+            }
+            VMsg::Tick => {
+                if let Some(e) = &self.vc.engine {
+                    self.vc.levels = e.levels();
+                    if let Some(err) = self.vc.levels.error.take() {
+                        self.toast(format!("Problema no áudio: {err}"));
+                    }
+                }
+                let due = self.vc.last_chime.is_none_or(|t| t.elapsed() > Duration::from_millis(3300));
+                if !self.vc.ringing.is_empty() && due {
+                    self.vc.last_chime = Some(Instant::now());
+                    self.chime(chime::Kind::Ring, 0.8);
+                } else if let Some(t) = self.vc.ring_out {
+                    if t.elapsed() > Duration::from_secs(40) {
+                        self.voice_hangup();
+                        self.toast("Ninguém atendeu.");
+                    } else if due {
+                        self.vc.last_chime = Some(Instant::now());
+                        self.chime(chime::Kind::Ring, 0.3);
+                    }
+                }
+            }
+        }
+        Task::none()
+    }
+
+    pub(crate) fn on_voice_event(&mut self, e: Event) -> Task<Msg> {
+        let Some(n) = self.node.clone() else { return Task::none() };
+        match e {
+            Event::Voice => {
+                let before: Vec<EndpointId> = self.vc.ringing.iter().map(|(u, _)| *u).collect();
+                self.vc.ringing = n.voice_ringing();
+                for (u, _) in &self.vc.ringing {
+                    if !before.contains(u) {
+                        let nick = self.friend(u).map(|f| f.nick.clone()).unwrap_or_default();
+                        crate::notify("Carillon", &format!("{nick} está te ligando"));
+                        self.vc.last_chime = None;
+                    }
+                }
+                if let Some(room @ Room::Dm(..)) = n.voice_state().room {
+                    let count = n.voice_participants(&room).len();
+                    if count >= 2 {
+                        if !self.vc.dm_connected {
+                            self.vc.since = Some(Instant::now());
+                            self.chime(chime::Kind::Join, 0.6);
+                        }
+                        self.vc.dm_connected = true;
+                        self.vc.ring_out = None;
+                    } else if self.vc.dm_connected {
+                        self.voice_hangup();
+                        self.chime(chime::Kind::Leave, 0.6);
+                        self.toast("Chamada encerrada.");
+                    }
+                }
+                // a sala sumiu (expulso, canal apagado)
+                if n.voice_state().room.is_none() && self.vc.engine.is_some() {
+                    self.stop_engine();
+                }
+            }
+            Event::CallDeclined { user } => {
+                let nick = self.friend(&user).map(|f| f.nick.clone()).unwrap_or_default();
+                self.voice_hangup();
+                self.toast(format!("{nick} recusou a chamada."));
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    // ------------------------------------------------------------ view
+
+    /// Avatar com anel verde quando a pessoa fala.
+    pub(crate) fn talk_avatar<'a>(&'a self, u: &EndpointId, nick: &str, size: f32) -> Element<'a, Msg> {
+        let me = self.me_id();
+        let h = if Some(*u) == me {
+            self.me_avatar.as_ref()
+        } else {
+            self.avatars.get(u).map(|a| &a.1).or_else(|| self.mavatars.get(u).map(|a| &a.1))
+        };
+        let on = self.speaking(u);
+        container(avatar(h, nick, u, size))
+            .padding(2)
+            .style(move |_| container::Style {
+                border: iced::Border { radius: (size / 2.0 + 3.0).into(), width: 2.0, color: if on { GOOD } else { iced::Color::TRANSPARENT } },
+                ..Default::default()
+            })
+            .into()
+    }
+
+    pub(crate) fn nick_of(&self, u: &EndpointId) -> String {
+        if Some(*u) == self.me_id() {
+            return self.me_nick.clone();
+        }
+        if let Some(f) = self.friend(u) {
+            return f.nick.clone();
+        }
+        self.guilds.iter().find_map(|s| s.members.get(u).map(|m| m.nick.clone())).unwrap_or_else(|| u.fmt_short().to_string())
+    }
+
+    /// Participantes de um canal de voz (na lista de canais).
+    pub(crate) fn voice_people_owned(&self, people: Vec<Participant>) -> Element<'_, Msg> {
+        let mut col = column![].spacing(2).padding(iced::Padding { left: 30.0, top: 2.0, bottom: 4.0, right: 4.0 });
+        for p in &people {
+            let nick = self.nick_of(&p.user);
+            let mut r = row![
+                self.talk_avatar(&p.user, &nick, 20.0),
+                text(nick.clone())
+                    .size(13)
+                    .font(MEDIUM)
+                    .color(if self.speaking(&p.user) { TEXT } else { MUTED })
+                    .wrapping(text::Wrapping::None)
+                    .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if p.deaf {
+                r = r.push(icon(&ICONS.headphone_off, 13.0, BAD));
+            } else if p.muted {
+                r = r.push(icon(&ICONS.mic_off, 13.0, BAD));
+            }
+            col = col.push(r);
+        }
+        col.into()
+    }
+
+    fn room_label(&self, room: &Room) -> (String, String) {
+        match room {
+            Room::Channel(g, c) => {
+                let s = self.guilds.iter().find(|s| s.id == *g);
+                let ch = s.and_then(|s| s.channels.iter().find(|x| x.id == *c)).map(|c| c.name.clone()).unwrap_or_default();
+                (ch, s.map(|s| s.name.clone()).unwrap_or_default())
+            }
+            Room::Dm(..) => {
+                let other = self.me_id().and_then(|me| room.other(&me));
+                ("Chamada".into(), other.map(|u| self.nick_of(&u)).unwrap_or_default())
+            }
+        }
+    }
+
+    fn elapsed(&self) -> String {
+        let s = self.vc.since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
+
+    /// Cartão "voz conectada" acima do painel do usuário.
+    pub(crate) fn voice_panel(&self) -> Option<Element<'_, Msg>> {
+        let st = self.node.as_ref()?.voice_state();
+        let room = st.room?;
+        let (a, b) = self.room_label(&room);
+        let (title, color) = if self.vc.ring_out.is_some() { ("Chamando…".to_string(), ACCENT) } else { (format!("Voz conectada · {}", self.elapsed()), GOOD) };
+        let mic = (self.vc.levels.mic * 100.0) as u16;
+        Some(
+            container(
+                row![
+                    icon(&ICONS.signal, 18.0, color),
+                    column![
+                        text(title).size(13).font(SEMIBOLD).color(color),
+                        text(format!("{a} / {b}")).size(12).color(MUTED).wrapping(text::Wrapping::None),
+                        meter(mic, self.vc.levels.me_speaking, 3.0)
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    tooltip(
+                        button(icon(&ICONS.phone_off, 17.0, BAD)).padding(7).style(btn_ghost).on_press(Msg::V(VMsg::Leave)),
+                        container(text("Desconectar").size(12)).padding([5, 9]).style(toast),
+                        tooltip::Position::Top,
+                    ),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .style(bg(USER_PANEL))
+            .into(),
+        )
+    }
+
+    /// Botões de mudo/surdo do painel do usuário.
+    pub(crate) fn mute_buttons(&self) -> Element<'_, Msg> {
+        let st = self.node.as_ref().map(|n| n.voice_state()).unwrap_or_default();
+        let muted = st.muted || st.deaf;
+        row![
+            tooltip(
+                button(icon(if muted { &ICONS.mic_off } else { &ICONS.mic }, 17.0, if muted { BAD } else { MUTED }))
+                    .padding(7)
+                    .style(btn_ghost)
+                    .on_press(Msg::V(VMsg::Mute)),
+                container(text(if muted { "Tirar mudo" } else { "Mudo" }).size(12)).padding([5, 9]).style(toast),
+                tooltip::Position::Top,
+            ),
+            tooltip(
+                button(icon(if st.deaf { &ICONS.headphone_off } else { &ICONS.headphones }, 17.0, if st.deaf { BAD } else { MUTED }))
+                    .padding(7)
+                    .style(btn_ghost)
+                    .on_press(Msg::V(VMsg::Deaf)),
+                container(text(if st.deaf { "Voltar a ouvir" } else { "Ensurdecer" }).size(12)).padding([5, 9]).style(toast),
+                tooltip::Position::Top,
+            ),
+        ]
+        .spacing(0)
+        .into()
+    }
+
+    /// Cartão de chamada chegando (canto inferior direito).
+    pub(crate) fn incoming_call(&self) -> Option<Element<'_, Msg>> {
+        let (u, room) = *self.vc.ringing.first()?;
+        let nick = self.nick_of(&u);
+        let av = self.avatars.get(&u).map(|a| &a.1);
+        let card = container(
+            column![
+                row![
+                    avatar(av, &nick, &u, 52.0),
+                    column![
+                        text(nick.clone()).size(17).font(SEMIBOLD),
+                        row![icon(&ICONS.phone_in, 14.0, GOOD), text("está te ligando…").size(13).color(MUTED)].spacing(6).align_y(Alignment::Center),
+                    ]
+                    .spacing(3)
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center),
+                row![
+                    button(row![icon(&ICONS.phone_off, 16.0, TEXT), text("Recusar").size(14).font(SEMIBOLD)].spacing(8).align_y(Alignment::Center))
+                        .padding([9, 16])
+                        .style(btn_danger)
+                        .on_press(Msg::V(VMsg::Decline(room))),
+                    button(row![icon(&ICONS.phone, 16.0, ACCENT_INK), text("Atender").size(14).font(SEMIBOLD).color(ACCENT_INK)].spacing(8).align_y(Alignment::Center))
+                        .padding([9, 18])
+                        .style(btn_good)
+                        .on_press(Msg::V(VMsg::Accept(room))),
+                ]
+                .spacing(10)
+            ]
+            .spacing(14),
+        )
+        .padding(18)
+        .width(320)
+        .style(modal_card);
+        Some(
+            container(card)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::alignment::Horizontal::Right)
+                .align_y(iced::alignment::Vertical::Bottom)
+                .padding(iced::Padding { right: 24.0, bottom: 90.0, ..Default::default() })
+                .into(),
+        )
+    }
+
+    /// Faixa de chamada no topo da conversa direta.
+    pub(crate) fn call_strip(&self, friend: &EndpointId) -> Option<Element<'_, Msg>> {
+        let n = self.node.as_ref()?;
+        let me = n.user_id()?;
+        let room = Room::dm(&me, friend);
+        if n.voice_state().room != Some(room) {
+            return None;
+        }
+        let people = n.voice_participants(&room);
+        let mut avs = row![].spacing(18).align_y(Alignment::Center);
+        for u in [me, *friend] {
+            let nick = self.nick_of(&u);
+            let here = people.iter().any(|p| p.user == u);
+            let a = self.talk_avatar(&u, &nick, 64.0);
+            avs = avs.push(column![a, text(nick).size(13).color(if here { TEXT } else { FAINT })].spacing(6).align_x(Alignment::Center));
+        }
+        let status = if self.vc.ring_out.is_some() { "Chamando…".to_string() } else { format!("Em chamada · {}", self.elapsed()) };
+        let st = n.voice_state();
+        let round = |ic: &iced::widget::svg::Handle, color: iced::Color, m: VMsg, danger: bool| {
+            button(container(icon(ic, 20.0, color)).center(44))
+                .padding(0)
+                .style(if danger { btn_danger } else { btn_secondary })
+                .on_press(Msg::V(m))
+        };
+        Some(
+            container(
+                column![
+                    avs,
+                    text(status).size(13).color(if self.vc.ring_out.is_some() { ACCENT } else { GOOD }),
+                    row![
+                        round(if st.muted || st.deaf { &ICONS.mic_off } else { &ICONS.mic }, if st.muted || st.deaf { BAD } else { TEXT }, VMsg::Mute, false),
+                        round(if st.deaf { &ICONS.headphone_off } else { &ICONS.headphones }, if st.deaf { BAD } else { TEXT }, VMsg::Deaf, false),
+                        round(&ICONS.phone_off, TEXT, VMsg::Leave, true),
+                    ]
+                    .spacing(12)
+                ]
+                .spacing(12)
+                .align_x(Alignment::Center),
+            )
+            .padding([18, 12])
+            .width(Length::Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .style(bg(RAIL))
+            .into(),
+        )
+    }
+}
+
+/// Barra de nível do microfone (0..100).
+pub(crate) fn meter<'a>(level: u16, on: bool, h: f32) -> Element<'a, Msg> {
+    let level = level.min(100);
+    row![
+        container(space()).width(Length::FillPortion(level.max(1))).height(h).style(panel(if on { GOOD } else { FAINT }, h / 2.0)),
+        container(space()).width(Length::FillPortion((100 - level).max(1))).height(h).style(panel(LINE, h / 2.0)),
+    ]
+    .width(Length::Fill)
+    .into()
+}

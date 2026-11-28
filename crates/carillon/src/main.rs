@@ -6,6 +6,7 @@ mod guild_ui;
 mod style;
 mod ui;
 mod update;
+mod voice_ui;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -32,6 +33,7 @@ use ui::{BOLD, ICONS, MEDIUM, SEMIBOLD, avatar, avatar_presence, icon};
 const COMPOSER: &str = "composer";
 const ADD_INPUT: &str = "add-friend";
 const MSG_LOG: &str = "msg-log";
+const DEFAULT_DEV: &str = "Padrão do sistema";
 
 pub fn main() -> iced::Result {
     update::remember_exe();
@@ -87,6 +89,11 @@ struct Draft {
     avatar_handle: Option<image::Handle>,
     no_relay: bool,
     error: Option<String>,
+    voice_in: String,
+    voice_out: String,
+    noise: bool,
+    ins: Vec<String>,
+    outs: Vec<String>,
     /// Subformulário de segurança aberto.
     sec: Option<Sec>,
     pw1: String,
@@ -162,6 +169,10 @@ enum Msg {
     UpdRestart,
     SetAutoUpdate(bool),
     G(guild_ui::GMsg),
+    V(voice_ui::VMsg),
+    DraftVoiceIn(String),
+    DraftVoiceOut(String),
+    DraftNoise(bool),
 }
 
 /// O que havia na área de transferência no Ctrl+V.
@@ -268,6 +279,7 @@ struct App {
     hide_members: bool,
     /// Mensagem de guilda sendo editada no compositor.
     editing: Option<MsgId>,
+    vc: voice_ui::VoiceUi,
     upd: Option<update::State>,
     upd_manual: bool,
     toasts: Vec<Toast>,
@@ -327,6 +339,11 @@ impl App {
             Subscription::run(node_worker),
             iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick),
             iced::time::every(update::EVERY).map(|_| Msg::UpdCheck(false)),
+            if self.vc.active() {
+                iced::time::every(Duration::from_millis(100)).map(|_| Msg::V(voice_ui::VMsg::Tick))
+            } else {
+                Subscription::none()
+            },
             iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Window(
                     w @ (window::Event::Focused
@@ -481,6 +498,12 @@ impl App {
 
     /// Avisa os amigos (fecha as conexões) antes de sair.
     fn quit(&self) -> Task<Msg> {
+        if let Some(n) = &self.node {
+            n.voice_leave();
+        }
+        if let Some(e) = &self.vc.engine {
+            e.stop();
+        }
         match self.node.clone() {
             Some(n) => Task::future(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(2), n.shutdown()).await;
@@ -497,6 +520,11 @@ impl App {
             avatar_handle: self.me_avatar.clone(),
             no_relay: self.node.as_ref().is_some_and(|n| n.no_relay()),
             error: None,
+            voice_in: self.node.as_ref().and_then(|n| n.setting("voice.in")).filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_DEV.into()),
+            voice_out: self.node.as_ref().and_then(|n| n.setting("voice.out")).filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_DEV.into()),
+            noise: self.node.as_ref().is_none_or(|n| n.flag("voice.noise", true)),
+            ins: std::iter::once(DEFAULT_DEV.to_string()).chain(carillon_voice::input_devices()).collect(),
+            outs: std::iter::once(DEFAULT_DEV.to_string()).chain(carillon_voice::output_devices()).collect(),
             sec: None,
             pw1: String::new(),
             pw2: String::new(),
@@ -519,6 +547,13 @@ impl App {
                     Ok("add") => View::Friends(Tab::Add),
                     Ok("all") => View::Friends(Tab::All),
                     Ok("pending") => View::Friends(Tab::Pending),
+                    Ok("call" | "ringing") => self
+                        .friends
+                        .iter()
+                        .filter(|f| f.state == FriendState::Friend)
+                        .max_by_key(|f| f.nick == "Sininho")
+                        .map(|f| View::Dm(f.id))
+                        .unwrap_or(View::Friends(Tab::Online)),
                     Ok("dm") => self
                         .friends
                         .iter()
@@ -542,6 +577,23 @@ impl App {
                     self.modal = Some(Modal::Settings(self.draft()));
                 }
                 let mut open = self.open_view(start);
+                if std::env::var("CARILLON_START_VIEW").as_deref() == Ok("call")
+                    && let View::Dm(f) = start
+                {
+                    open = Task::batch([
+                        open,
+                        Task::future(tokio::time::sleep(Duration::from_secs(4))).map(move |_| Msg::V(voice_ui::VMsg::Call(f))),
+                    ]);
+                }
+                if let Ok(v) = std::env::var("CARILLON_START_VIEW")
+                    && v == "voice"
+                    && let Some(s) = self.guilds.first().cloned()
+                    && let Some(c) = s.channels.iter().find(|c| c.voice)
+                {
+                    let t = self.open_view(View::Channel(s.id, s.text_channels().next().map(|c| c.id).unwrap_or(c.id)));
+                    let j = self.update_voice(voice_ui::VMsg::Join(carillon_core::Room::Channel(s.id, c.id)));
+                    open = Task::batch([t, j]);
+                }
                 if let Ok(v) = std::env::var("CARILLON_START_VIEW")
                     && v.starts_with("guild")
                     && let Some(t) = self.guild_start_view(&v)
@@ -630,6 +682,25 @@ impl App {
             }
             Msg::UpdRestart => self.relaunch(),
             Msg::G(m) => self.update_guild(m),
+            Msg::V(m) => self.update_voice(m),
+            Msg::DraftVoiceIn(v) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.voice_in = v;
+                }
+                Task::none()
+            }
+            Msg::DraftVoiceOut(v) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.voice_out = v;
+                }
+                Task::none()
+            }
+            Msg::DraftNoise(v) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.noise = v;
+                }
+                Task::none()
+            }
             Msg::SetAutoUpdate(v) => {
                 if let Some(n) = &self.node {
                     let _ = n.set_flag("auto_update", v);
@@ -1121,6 +1192,13 @@ impl App {
                     d.error = Some(format!("{e:#}"));
                     return Task::none();
                 }
+                let dev = |s: &str| (s != DEFAULT_DEV).then(|| s.to_string());
+                let _ = n.set_setting("voice.in", dev(&d.voice_in).as_deref());
+                let _ = n.set_setting("voice.out", dev(&d.voice_out).as_deref());
+                let _ = n.set_flag("voice.noise", d.noise);
+                if let Some(e) = &self.vc.engine {
+                    e.set_capture(carillon_voice::CaptureOpts { noise_suppression: d.noise, ..Default::default() });
+                }
                 let relay_changed = d.no_relay != n.no_relay();
                 if relay_changed {
                     let _ = n.set_no_relay(d.no_relay);
@@ -1207,6 +1285,7 @@ impl App {
             Event::Notice(s) => self.toast(s),
             Event::Security(s) => self.alert(s),
             Event::Account => self.reload_friends(),
+            e @ (Event::Voice | Event::CallDeclined { .. }) => return self.on_voice_event(e),
             e @ (Event::Guild { .. }
             | Event::GuildMessage { .. }
             | Event::GuildTyping { .. }
@@ -1267,6 +1346,9 @@ impl App {
         }
         if let Some(m) = &self.modal {
             layers = layers.push(self.modal_view(m));
+        }
+        if let Some(c) = self.incoming_call() {
+            layers = layers.push(c);
         }
         if !self.toasts.is_empty() {
             layers = layers.push(self.toasts_view());
@@ -1429,22 +1511,22 @@ impl App {
                 ]
                 .spacing(1)
                 .width(Length::Fill),
-                tooltip(
-                    button(icon(&ICONS.copy, 17.0, MUTED)).padding(7).style(btn_ghost).on_press(Msg::CopyCode),
-                    container(text("Copiar meu código").size(12)).padding([5, 9]).style(toast),
-                    tooltip::Position::Top,
-                ),
+                self.mute_buttons(),
                 tooltip(
                     button(icon(&ICONS.settings, 18.0, MUTED)).padding(7).style(btn_ghost).on_press(Msg::OpenSettings),
                     container(text("Configurações").size(12)).padding([5, 9]).style(toast),
                     tooltip::Position::Top,
                 ),
             ]
-            .spacing(8)
+            .spacing(2)
             .align_y(Alignment::Center),
         )
         .padding([10, 10])
         .style(bg(USER_PANEL));
+        let user: Element<_> = match self.voice_panel() {
+            Some(p) => column![p, container(space().height(1)).width(Length::Fill).style(bg(LINE)), user].into(),
+            None => user.into(),
+        };
 
         let mut side = column![header, list];
         if let Some(b) = self.update_banner() {
@@ -1749,16 +1831,13 @@ impl App {
                 path_chip,
                 space::horizontal(),
                 tooltip(
-                    button(icon(&ICONS.volume, 20.0, FAINT)).padding(8).style(btn_ghost),
-                    container(
-                        column![
-                            text("Chamada de voz").size(12).font(SEMIBOLD),
-                            text("Chega na fase de voz").size(11).color(MUTED)
-                        ]
-                        .spacing(1)
-                    )
-                    .padding([5, 9])
-                    .style(toast),
+                    button(icon(&ICONS.phone, 20.0, if online { TEXT } else { FAINT }))
+                        .padding(8)
+                        .style(btn_ghost)
+                        .on_press_maybe(online.then_some(Msg::V(voice_ui::VMsg::Call(f.id)))),
+                    container(text(if online { "Chamada de voz" } else { "Chamada de voz (amigo offline)" }).size(12))
+                        .padding([5, 9])
+                        .style(toast),
                     tooltip::Position::Bottom,
                 ),
                 tooltip(
@@ -1802,8 +1881,10 @@ impl App {
         };
         let composer = self.composer_box(placeholder, true);
 
+        let strip: Element<_> = self.call_strip(&f.id).unwrap_or_else(|| space().into());
         column![
             header,
+            strip,
             log,
             container(column![composer, container(typing).padding([3, 6])].spacing(2)).padding(iced::Padding {
                 top: 0.0,
@@ -2209,7 +2290,7 @@ impl App {
                 column![
                     ui::logo(72.0),
                     text("Bem-vindo ao Carillon").size(24).font(BOLD),
-                    text("Conversas, arquivos e (em breve) voz, direto entre PCs. Sem servidor central, sem conta, sem senha.")
+                    text("Conversas, chamadas de voz e arquivos, direto entre PCs. Sem servidor central, sem conta, sem senha.")
                         .size(14)
                         .color(MUTED)
                         .align_x(alignment::Horizontal::Center),
@@ -2283,6 +2364,8 @@ impl App {
                 .spacing(6),
             );
             col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
+            col = col.push(self.voice_settings(d));
+            col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
             col = col.push(self.updates_view());
             col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
             col = col.push(self.security_view(d));
@@ -2301,6 +2384,55 @@ impl App {
             .max_height(700)
             .style(modal_card)
             .into()
+    }
+
+    fn voice_settings<'a>(&'a self, d: &'a Draft) -> Element<'a, Msg> {
+        let mic = (self.vc.levels.mic * 100.0) as u16;
+        let mut col = column![
+            text("VOZ E ÁUDIO").size(11).font(SEMIBOLD).color(FAINT),
+            row![
+                column![
+                    text("Microfone").size(13).font(MEDIUM),
+                    iced::widget::pick_list(d.ins.clone(), Some(d.voice_in.clone()), Msg::DraftVoiceIn).text_size(13).padding([7, 10]),
+                ]
+                .spacing(5)
+                .width(Length::Fill),
+                column![
+                    text("Saída").size(13).font(MEDIUM),
+                    iced::widget::pick_list(d.outs.clone(), Some(d.voice_out.clone()), Msg::DraftVoiceOut).text_size(13).padding([7, 10]),
+                ]
+                .spacing(5)
+                .width(Length::Fill),
+            ]
+            .spacing(12),
+            row![
+                column![
+                    text("Supressão de ruído").size(15).font(SEMIBOLD),
+                    text("Tira ventilador, teclado e chiado do microfone (RNNoise). Só transmite quando você fala.")
+                        .size(12)
+                        .color(MUTED),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                toggler(d.noise).on_toggle(Msg::DraftNoise).size(22),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12);
+        if self.vc.engine.is_some() {
+            col = col.push(
+                row![
+                    text("Seu microfone agora").size(12).color(MUTED),
+                    voice_ui::meter(mic, self.vc.levels.me_speaking, 6.0),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        } else {
+            col = col.push(text("Fones de ouvido evitam eco. Microfone e saída novos valem na próxima chamada.").size(12).color(FAINT));
+        }
+        col.into()
     }
 
     fn updates_view(&self) -> Element<'_, Msg> {

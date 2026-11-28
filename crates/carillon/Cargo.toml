@@ -7,6 +7,7 @@ description = "Chat, voz e amigos de PC para PC, sem servidor central"
 
 [dependencies]
 carillon-core = { path = "../carillon-core" }
+carillon-voice = { path = "../carillon-voice" }
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 iced = { version = "0.14", features = ["tokio", "image", "svg", "advanced"] }

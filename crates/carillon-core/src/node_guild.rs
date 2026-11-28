@@ -645,6 +645,7 @@ impl Node {
                 self.emit(Event::GuildGone { id: *g, name: state.name.clone(), reason });
             }
             self.emit(Event::Guild { id: *g });
+            self.voice_prune(g);
         }
         for (channel, id, is_new) in out.messages {
             self.emit(Event::GuildMessage { guild: *g, channel, id, new: is_new });

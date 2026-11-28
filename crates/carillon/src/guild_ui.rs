@@ -869,23 +869,37 @@ impl App {
             list = list.push(button(r).width(Length::Fill).padding([7, 8]).style(btn_item(active)).on_press(Msg::Open(View::Channel(g, c.id))));
         }
         list = list.push(section("CANAIS DE VOZ", true));
+        let in_voice = self.node.as_ref().map(|n| n.voice_channels(&g)).unwrap_or_default();
+        let my_room = self.node.as_ref().and_then(|n| n.voice_state().room);
         for c in s.channels.iter().filter(|c| c.voice) {
+            let here = my_room == Some(carillon_core::Room::Channel(g, c.id));
             let mut r = row![
-                icon(&ICONS.volume, 17.0, FAINT),
-                text(c.name.clone()).size(15).font(MEDIUM).color(MUTED).wrapping(text::Wrapping::None).width(Length::Fill),
+                icon(&ICONS.volume, 17.0, if here { GOOD } else { FAINT }),
+                text(c.name.clone())
+                    .size(15)
+                    .font(MEDIUM)
+                    .color(if here { TEXT } else { MUTED })
+                    .wrapping(text::Wrapping::None)
+                    .width(Length::Fill),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
             if p & perm::MANAGE_CHANNELS != 0 {
                 r = r.push(button(icon(&ICONS.settings, 14.0, FAINT)).padding(2).style(btn_ghost).on_press(Msg::G(GMsg::EditChannel(g, c.id))));
             }
-            list = list.push(tooltip(
-                container(r).padding([7, 8]).width(Length::Fill),
-                container(column![text("Canal de voz").size(12).font(SEMIBOLD), text("A voz chega na fase 3").size(11).color(MUTED)].spacing(1))
-                    .padding([5, 9])
-                    .style(toast),
-                tooltip::Position::Right,
-            ));
+            let can = p & perm::CONNECT != 0;
+            list = list.push(
+                button(r)
+                    .width(Length::Fill)
+                    .padding([7, 8])
+                    .style(btn_item(here))
+                    .on_press_maybe((can && !here).then_some(Msg::V(crate::voice_ui::VMsg::Join(carillon_core::Room::Channel(g, c.id))))),
+            );
+            if let Some(people) = in_voice.get(&c.id)
+                && !people.is_empty()
+            {
+                list = list.push(self.voice_people_owned(people.clone()));
+            }
         }
         (header.into(), scrollable(list).style(scroll).height(Length::Fill).into())
     }

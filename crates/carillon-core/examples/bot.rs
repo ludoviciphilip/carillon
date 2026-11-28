@@ -9,6 +9,10 @@
 //! Guildas: `BOT_GUILD_CREATE=<nome>` funda (e grava o convite em `BOT_INVITE_OUT`),
 //! `BOT_GUILD_JOIN=<SRV…>` entra, `BOT_GUILD_SAY=a|b|c` fala no primeiro canal,
 //! `BOT_GUILD_MOD=<apelido>` (no dono) dá o cargo Moderação a essa pessoa.
+//! Voz: `BOT_VOICE=1` entra no primeiro canal de voz falando sílabas sintéticas
+//! (`BOT_VOICE_MUTED=1` entra mudo), `BOT_CALL=1` liga para o primeiro amigo,
+//! `BOT_ANSWER=1` atende chamadas, `BOT_RECORD=<arquivo.raw>` grava o que ouviu
+//! (f32 48 kHz mono) ao sair com Ctrl+C/kill.
 
 use std::time::Duration;
 
@@ -16,6 +20,42 @@ use carillon_core::{
     Config, Event, FriendState, Node,
     guild::{GuildId, perm},
 };
+
+fn fake_speech() -> Vec<f32> {
+    let r = 48_000usize;
+    (0..r * 3)
+        .map(|i| {
+            let t = i as f32 / r as f32;
+            let syl = (t * 3.3).fract();
+            let env = if syl < 0.55 { (syl / 0.55 * std::f32::consts::PI).sin() } else { 0.0 };
+            let f0 = 170.0 + 30.0 * (t * 1.7).sin();
+            env * (1..7).map(|h| (0.32 / h as f32) * (std::f32::consts::TAU * f0 * h as f32 * t).sin()).sum::<f32>()
+        })
+        .collect()
+}
+
+/// Motor de voz do robô (sem dispositivos).
+fn voice_engine(n: &Node) -> carillon_voice::Engine {
+    use carillon_voice::*;
+    let input = if std::env::var("BOT_VOICE_MUTED").is_ok() { Input::Silence } else { Input::Samples(std::sync::Arc::new(fake_speech())) };
+    let n2 = n.clone();
+    let e = Engine::start(
+        Config {
+            input,
+            output: Output::Null { record: std::env::var("BOT_RECORD").is_ok() },
+            capture: CaptureOpts { noise_suppression: false, ..Default::default() },
+            volume: 1.0,
+        },
+        move |p| n2.voice_send(&p),
+    )
+    .expect("motor de voz");
+    let e2 = e.clone();
+    n.set_voice_sink(Some(std::sync::Arc::new(move |u: carillon_core::EndpointId, p: &[u8]| e2.push(*u.as_bytes(), p))));
+    if std::env::var("BOT_VOICE_MUTED").is_ok() {
+        n.voice_set_flags(true, false);
+    }
+    e
+}
 
 fn guild_say(n: &Node, g: GuildId, lines: String, image: Option<String>) {
     let n = n.clone();
@@ -31,6 +71,15 @@ fn guild_say(n: &Node, g: GuildId, lines: String, image: Option<String>) {
             let _ = n.guild_send_file(&g, &ch, p.into(), "a vista da janela da taverna").await;
         }
     });
+}
+
+static RECORDER: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Option<carillon_voice::Engine>>>> =
+    std::sync::OnceLock::new();
+
+fn set_recorder(e: &Option<carillon_voice::Engine>) {
+    if let (Some(slot), Some(e)) = (RECORDER.get(), e) {
+        *slot.lock().unwrap() = Some(e.clone());
+    }
 }
 
 #[tokio::main]
@@ -58,6 +107,23 @@ async fn main() -> anyhow::Result<()> {
     let silent = std::env::var("BOT_SILENT").is_ok();
     let say = std::env::var("BOT_GUILD_SAY").unwrap_or_default();
     let modr = std::env::var("BOT_GUILD_MOD").ok();
+    let mut engine: Option<carillon_voice::Engine> = None;
+    let want_voice = std::env::var("BOT_VOICE").is_ok();
+    let want_call = std::env::var("BOT_CALL").is_ok();
+    let answer = std::env::var("BOT_ANSWER").is_ok();
+    if let Ok(path) = std::env::var("BOT_RECORD") {
+        // grava o que ouviu de tempos em tempos
+        let slot: std::sync::Arc<std::sync::Mutex<Option<carillon_voice::Engine>>> = Default::default();
+        RECORDER.set(slot.clone()).ok();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if let Some(e) = slot.lock().unwrap().as_ref() {
+                let v = e.recorded();
+                let bytes: Vec<u8> = v.iter().flat_map(|s| s.to_le_bytes()).collect();
+                let _ = std::fs::write(&path, bytes);
+            }
+        });
+    }
     if let Ok(name) = std::env::var("BOT_GUILD_CREATE") {
         let g = node.create_guild(&name)?;
         let s = node.guild(&g).unwrap();
@@ -139,6 +205,26 @@ async fn main() -> anyhow::Result<()> {
                 eprintln!("guilda: {r:?}");
                 if let Ok((g, _)) = r {
                     guild_say(&node, g, say.clone(), if silent { None } else { image.clone() });
+                    if want_voice
+                        && let Some(c) = node.guild(&g).and_then(|s| s.channels.iter().find(|c| c.voice).map(|c| c.id))
+                    {
+                        engine.get_or_insert_with(|| voice_engine(&node));
+                        set_recorder(&engine);
+                        match node.voice_join(carillon_core::Room::Channel(g, c)) {
+                            Ok(()) => eprintln!("na sala de voz"),
+                            Err(e) => eprintln!("voz: {e:#}"),
+                        }
+                    }
+                }
+            }
+            Event::Voice => {
+                if answer
+                    && let Some((u, room)) = node.voice_ringing().first().copied()
+                {
+                    eprintln!("atendendo {}", u.fmt_short());
+                    engine.get_or_insert_with(|| voice_engine(&node));
+                    set_recorder(&engine);
+                    let _ = node.voice_join(room);
                 }
             }
             Event::Guild { id } => {
@@ -170,6 +256,27 @@ async fn main() -> anyhow::Result<()> {
                     let who = n.guild(&guild).and_then(|s| s.handle_of(&m.author).map(str::to_string)).unwrap_or_default();
                     let _ = n.guild_send(&guild, &channel, &format!("Boa pergunta, @{who}! 🔔"), None);
                 });
+            }
+            Event::Presence { online: true, .. } if want_voice && node.voice_state().room.is_none() && !node.guilds().is_empty() => {
+                let s = node.guilds().into_iter().next().unwrap();
+                if let Some(c) = s.channels.iter().find(|c| c.voice) {
+                    engine.get_or_insert_with(|| voice_engine(&node));
+                    set_recorder(&engine);
+                    match node.voice_join(carillon_core::Room::Channel(s.id, c.id)) {
+                        Ok(()) => eprintln!("na sala de voz"),
+                        Err(e) => eprintln!("voz: {e:#}"),
+                    }
+                }
+            }
+            Event::Presence { peer, online: true } if want_call && node.voice_state().room.is_none() => {
+                if let Some(me) = node.user_id()
+                    && node.friend(&peer).is_some_and(|f| f.state == FriendState::Friend)
+                {
+                    eprintln!("ligando para {}", peer.fmt_short());
+                    engine.get_or_insert_with(|| voice_engine(&node));
+                    set_recorder(&engine);
+                    let _ = node.voice_join(carillon_core::Room::dm(&me, &peer));
+                }
             }
             Event::Presence { peer, online } => {
                 eprintln!("{} {}", peer.fmt_short(), if online { "online" } else { "offline" });

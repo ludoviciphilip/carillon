@@ -36,6 +36,9 @@ use crate::{
 
 #[path = "node_guild.rs"]
 mod node_guild;
+#[path = "node_voice.rs"]
+mod node_voice;
+pub use node_voice::{Participant, Room, VoiceSink, VoiceState};
 
 /// Imagens até este tamanho são baixadas sozinhas para aparecer no chat.
 pub const AUTO_DOWNLOAD_IMAGE: u64 = 12 * 1024 * 1024;
@@ -93,6 +96,10 @@ pub enum Event {
     Joined(Result<(crate::guild::GuildId, String), String>),
     /// Saí da guilda (expulso, banido, dissolvida; `reason` vazio = saí eu).
     GuildGone { id: crate::guild::GuildId, name: String, reason: String },
+    /// Alguém entrou/saiu de sala de voz, mudo, chamada tocando...
+    Voice,
+    /// Recusaram a chamada direta que eu fiz.
+    CallDeclined { user: UserId },
 }
 
 #[derive(Clone)]
@@ -121,6 +128,9 @@ struct Inner {
     /// Aparelhos de fora que apresentaram convite válido.
     guests: Mutex<HashMap<DeviceId, HashSet<crate::guild::GuildId>>>,
     gtyping_sent: Mutex<HashMap<(crate::guild::GuildId, crate::guild::ChannelId), Instant>>,
+    voice_me: Mutex<VoiceState>,
+    voice_peers: Mutex<HashMap<DeviceId, (UserId, VoiceState)>>,
+    voice_sink: Mutex<Option<VoiceSink>>,
     store: Store,
     cfg: Config,
     no_relay: bool,
@@ -236,6 +246,9 @@ impl Node {
                 joins: Default::default(),
                 guests: Default::default(),
                 gtyping_sent: Default::default(),
+                voice_me: Default::default(),
+                voice_peers: Default::default(),
+                voice_sink: Default::default(),
                 store,
                 cfg,
                 no_relay,
@@ -469,6 +482,15 @@ impl Node {
 
     pub fn set_onboarded(&self) -> Result<()> {
         self.inner.store.kv_set("onboarded", &[1])
+    }
+
+    /// Preferência de texto do app (ex.: microfone escolhido).
+    pub fn setting(&self, key: &str) -> Option<String> {
+        self.inner.store.kv_get(&format!("set.{key}")).ok().flatten().map(|v| String::from_utf8_lossy(&v).into_owned())
+    }
+
+    pub fn set_setting(&self, key: &str, v: Option<&str>) -> Result<()> {
+        self.inner.store.kv_set(&format!("set.{key}"), v.unwrap_or("").as_bytes())
     }
 
     /// Preferência booleana genérica do app (ex.: `auto_update`).
@@ -1015,6 +1037,7 @@ impl Node {
             _ => {}
         }
         self.guild_session_start(&sess);
+        self.voice_session_start(&sess);
 
         // streams de arquivo
         {
@@ -1074,6 +1097,7 @@ impl Node {
         conn.close(0u32.into(), b"fim");
         self.inner.guests.lock().unwrap().remove(&device);
         if removed {
+            self.voice_session_end(&device);
             let _ = st.touch_seen(&user);
             let _ = st.touch_device(&device);
             if self.sessions_of(&user).is_empty() {
@@ -1307,6 +1331,7 @@ impl Node {
             | Wire::JoinRequest { .. }
             | Wire::JoinReply { .. }
             | Wire::GuildTyping { .. }) => self.handle_guild(w, s),
+            w @ (Wire::Voice(_) | Wire::CallDecline { .. }) => self.handle_voice(w, s),
             Wire::CloneWarning => {
                 self.emit(Event::Security(
                     "Um amigo viu duas cópias deste aparelho online ao mesmo tempo. Se você não abriu o Carillon em outro PC com um backup, alguém pode ter copiado sua conta: use \"Revogar outros aparelhos\" nas Configurações.".into(),

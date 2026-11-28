@@ -16,10 +16,13 @@ tela e arquivos), 100% Rust, sem servidor central. Irmão do
 crates/
   carillon/         app (interface Iced)
   carillon-core/    rede P2P (iroh), protocolo, SQLite, arquivos
+  carillon-voice/   voz: microfone/saída (cpal), Opus 100% Rust, RNNoise, mixagem
   carillon-probe/   fase 0: teste de conexão em linha de comando
 scripts/
   seed-demo.sh      cria amigos-robô e dados de exemplo
   shots.sh          capturas automáticas da interface
+  voice-e2e.sh      dois robôs numa chamada de verdade; confere o áudio que chegou
+  voice-shots.sh    capturas da voz (canal, chamada, chamada chegando)
 ```
 
 ## Contas: frase de recuperação + aparelhos
@@ -69,6 +72,28 @@ Os "servidores" do Discord, sem servidor nenhum:
 - Arquivos em canais: baixados de quem tiver (autor primeiro, depois outros membros).
 - Limite honesto: apagar/banir obriga clientes honestos; uma cópia modificada pode
   guardar o que quiser, só não consegue forjar eventos.
+
+## Voz (fase 3)
+
+| Canal de voz | Chamada direta | Chamada chegando |
+|---|---|---|
+| ![](docs/voz.png) | ![](docs/chamada.png) | ![](docs/tocando.png) |
+
+- **Chamadas diretas** com amigos (toca do outro lado com um carrilhão sintetizado;
+  atender, recusar, 40 s sem resposta = "ninguém atendeu") e **canais de voz** nas guildas
+  (entra com um clique, vê quem está e quem está falando).
+- Áudio: 48 kHz mono, quadros de 20 ms, **Opus** via [`opus1`](https://crates.io/crates/opus1)
+  (porta do libopus 1.6 em Rust puro, sem C: compila para Windows sem CMake) a 32 kbps,
+  com FEC embutido (recupera um pacote perdido) e PLC.
+- **Supressão de ruído** RNNoise ([`nnnoiseless`](https://crates.io/crates/nnnoiseless)) e
+  porta de ruído: só transmite quando você fala (economiza banda e não manda chiado).
+- Buffer de jitter por pessoa (junta 60 ms antes de tocar, teto de 200 ms), mixagem com volume por pessoa,
+  mudo/surdo visíveis para todos.
+- Transporte: **datagramas QUIC** na mesma conexão do iroh (já cifrada, já com hole
+  punching). Nada de retransmissão: voz atrasada não serve. Cada pacote carrega o ID da
+  sala, e só quem está na sala recebe.
+- Mesh: cada um manda para cada um. Bom até ~10 pessoas por sala; acima disso, o plano é
+  eleger um membro como repetidor.
 
 ## Atualização automática
 

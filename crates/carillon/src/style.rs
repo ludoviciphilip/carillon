@@ -173,6 +173,20 @@ pub fn btn_primary(_: &Theme, s: button::Status) -> button::Style {
     }
 }
 
+pub fn btn_good(_: &Theme, s: button::Status) -> button::Style {
+    let c = match s {
+        button::Status::Hovered => rgb(0x7be3ad),
+        button::Status::Pressed => rgb(0x4cc086),
+        _ => GOOD,
+    };
+    button::Style {
+        background: Some(c.into()),
+        text_color: ACCENT_INK,
+        border: Border { radius: 8.0.into(), ..Default::default() },
+        ..Default::default()
+    }
+}
+
 pub fn btn_secondary(_: &Theme, s: button::Status) -> button::Style {
     let bg = match s {
         button::Status::Hovered => rgba(0xffffff, 0.10),
