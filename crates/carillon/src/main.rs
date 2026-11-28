@@ -104,6 +104,10 @@ enum Msg {
     Send,
     Attach,
     Picked(Vec<PathBuf>),
+    PasteKey,
+    Clipboard(Clip),
+    RemoveAttachment(usize),
+    Escape,
     Sent(Result<(), String>),
     Hover(Option<MsgId>),
     Unhover(MsgId),
@@ -121,6 +125,57 @@ enum Msg {
     AvatarPicked(Option<PathBuf>),
     SaveDraft,
     DismissToast(u64),
+}
+
+/// O que havia na área de transferência no Ctrl+V.
+#[derive(Debug, Clone)]
+enum Clip {
+    Image(PathBuf),
+    Files(Vec<PathBuf>),
+    Nothing,
+    Error(String),
+}
+
+/// Arquivo esperando o Enter, mostrado acima da caixa de mensagem.
+struct Attachment {
+    path: PathBuf,
+    name: String,
+    size: u64,
+    thumb: Option<(image::Handle, f32, f32)>,
+    /// Imagem colada que só existe por causa do Ctrl+V (apaga se removida).
+    temporary: bool,
+}
+
+fn read_clipboard(dir: &std::path::Path) -> Clip {
+    let mut cb = match arboard::Clipboard::new() {
+        Ok(c) => c,
+        Err(e) => return Clip::Error(e.to_string()),
+    };
+    if let Ok(files) = cb.get().file_list() {
+        let files: Vec<PathBuf> = files.into_iter().filter(|p| p.is_file()).collect();
+        if !files.is_empty() {
+            return Clip::Files(files);
+        }
+    }
+    match cb.get_image() {
+        Ok(img) => {
+            let Some(buf) =
+                ::image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned())
+            else {
+                return Clip::Error("imagem inválida".into());
+            };
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                return Clip::Error(e.to_string());
+            }
+            let name = chrono::Local::now().format("imagem-colada-%Y%m%d-%H%M%S.png").to_string();
+            let path = dir.join(name);
+            match buf.save(&path) {
+                Ok(()) => Clip::Image(path),
+                Err(e) => Clip::Error(e.to_string()),
+            }
+        }
+        Err(_) => Clip::Nothing,
+    }
 }
 
 struct Toast {
@@ -158,6 +213,7 @@ struct App {
     progress: HashMap<MsgId, (u64, u64)>,
     typing: HashMap<EndpointId, Instant>,
     hovered: Option<MsgId>,
+    attachments: Vec<Attachment>,
     dragging: bool,
     focused: bool,
 
@@ -227,6 +283,11 @@ impl App {
                     | window::Event::FilesHoveredLeft
                     | window::Event::CloseRequested),
                 ) => Some(Msg::Window(w)),
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => match key.as_ref() {
+                    iced::keyboard::Key::Character("v" | "V") if modifiers.command() => Some(Msg::PasteKey),
+                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => Some(Msg::Escape),
+                    _ => None,
+                },
                 _ => None,
             }),
         ])
@@ -268,6 +329,36 @@ impl App {
         }
     }
 
+    fn add_attachments(&mut self, paths: Vec<PathBuf>) {
+        let temp_dir = self.node.as_ref().map(|n| n.data_dir().join("enviados"));
+        for path in paths {
+            if self.attachments.iter().any(|a| a.path == path) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&path) else { continue };
+            if !meta.is_file() {
+                self.toast("Pastas ainda não podem ser enviadas; mande os arquivos.");
+                continue;
+            }
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let thumb = if is_image(&name) {
+                ::image::image_dimensions(&path).ok().map(|(w, h)| {
+                    let s = (150.0 / w as f32).min(110.0 / h as f32).min(1.0);
+                    (image::Handle::from_path(&path), w as f32 * s, h as f32 * s)
+                })
+            } else {
+                None
+            };
+            let temporary = temp_dir.as_ref().is_some_and(|d| path.starts_with(d))
+                && name.starts_with("imagem-colada-");
+            self.attachments.push(Attachment { path, name, size: meta.len(), thumb, temporary });
+        }
+        if self.attachments.len() > 10 {
+            self.attachments.truncate(10);
+            self.toast("Até 10 arquivos por vez.");
+        }
+    }
+
     fn toast(&mut self, t: impl Into<String>) {
         self.toast_seq += 1;
         self.toasts.push(Toast { id: self.toast_seq, text: t.into(), at: Instant::now() });
@@ -281,6 +372,14 @@ impl App {
     }
 
     fn open_view(&mut self, v: View) -> Task<Msg> {
+        if self.view != Some(v) {
+            // Anexos não "vazam" para outra conversa.
+            for a in self.attachments.drain(..) {
+                if a.temporary {
+                    let _ = std::fs::remove_file(&a.path);
+                }
+            }
+        }
         self.view = Some(v);
         self.hovered = None;
         match v {
@@ -344,7 +443,14 @@ impl App {
                 } else if std::env::var("CARILLON_START_VIEW").as_deref() == Ok("settings") {
                     self.modal = Some(Modal::Settings(self.draft()));
                 }
-                self.open_view(start)
+                let open = self.open_view(start);
+                if std::env::var("CARILLON_TEST_PASTE").is_ok() {
+                    // Simula um Ctrl+V depois de abrir (testes sem teclado).
+                    return open.chain(
+                        Task::future(tokio::time::sleep(Duration::from_secs(2))).map(|_| Msg::PasteKey),
+                    );
+                }
+                open
             }
             Msg::NodeFailed(e) => {
                 self.boot_error = Some(e);
@@ -465,13 +571,81 @@ impl App {
                 Task::none()
             }
             Msg::Send => {
-                let (Some(n), Some(View::Dm(p))) = (&self.node, self.view) else { return Task::none() };
+                let (Some(n), Some(View::Dm(p))) = (self.node.clone(), self.view) else { return Task::none() };
+                if !self.attachments.is_empty() {
+                    // Arquivos em ordem; o texto vira legenda do primeiro.
+                    let files: Vec<PathBuf> = self.attachments.drain(..).map(|a| a.path).collect();
+                    let caption = std::mem::take(&mut self.composer);
+                    return Task::future(async move {
+                        for (i, path) in files.into_iter().enumerate() {
+                            let cap = if i == 0 { caption.as_str() } else { "" };
+                            n.send_file(&p, path, cap).await.map_err(|e| format!("{e:#}"))?;
+                        }
+                        Ok(())
+                    })
+                    .map(Msg::Sent);
+                }
                 if self.composer.trim().is_empty() {
                     return Task::none();
                 }
                 match n.send_text(&p, &self.composer) {
                     Ok(_) => self.composer.clear(),
                     Err(e) => self.toast(format!("{e:#}")),
+                }
+                Task::none()
+            }
+            Msg::PasteKey => {
+                let (Some(n), Some(View::Dm(_))) = (&self.node, self.view) else { return Task::none() };
+                if self.modal.is_some() {
+                    return Task::none();
+                }
+                let dir = n.data_dir().join("enviados");
+                Task::future(async move {
+                    tokio::task::spawn_blocking(move || read_clipboard(&dir))
+                        .await
+                        .unwrap_or_else(|e| Clip::Error(e.to_string()))
+                })
+                .map(Msg::Clipboard)
+            }
+            Msg::Clipboard(c) => {
+                match c {
+                    Clip::Files(paths) => {
+                        // Gerenciadores de arquivo também põem o caminho como texto:
+                        // tira o que a caixa de texto colou junto.
+                        for p in &paths {
+                            let s = p.to_string_lossy();
+                            for v in [format!("file://{s}"), s.to_string()] {
+                                if let Some(i) = self.composer.rfind(&v) {
+                                    self.composer.replace_range(i..i + v.len(), "");
+                                }
+                            }
+                        }
+                        self.composer = self.composer.trim_end().to_string();
+                        self.add_attachments(paths);
+                    }
+                    Clip::Image(path) => self.add_attachments(vec![path]),
+                    Clip::Nothing => {}
+                    Clip::Error(e) => self.toast(format!("Não consegui ler a área de transferência: {e}")),
+                }
+                operation::focus(COMPOSER)
+            }
+            Msg::RemoveAttachment(i) => {
+                if i < self.attachments.len() {
+                    let a = self.attachments.remove(i);
+                    if a.temporary {
+                        let _ = std::fs::remove_file(&a.path);
+                    }
+                }
+                Task::none()
+            }
+            Msg::Escape => {
+                if self.modal.is_some() {
+                    return self.update(Msg::CloseModal);
+                }
+                while let Some(a) = self.attachments.pop() {
+                    if a.temporary {
+                        let _ = std::fs::remove_file(&a.path);
+                    }
                 }
                 Task::none()
             }
@@ -485,21 +659,14 @@ impl App {
             })
             .map(Msg::Picked),
             Msg::Picked(paths) => {
-                let (Some(n), Some(View::Dm(p))) = (self.node.clone(), self.view) else {
+                if !matches!(self.view, Some(View::Dm(_))) {
                     if !paths.is_empty() {
                         self.toast("Abra uma conversa para enviar arquivos.");
                     }
                     return Task::none();
-                };
-                let caption = std::mem::take(&mut self.composer);
-                Task::batch(paths.into_iter().enumerate().map(|(i, path)| {
-                    let n = n.clone();
-                    let cap = if i == 0 { caption.clone() } else { String::new() };
-                    Task::future(async move {
-                        n.send_file(&p, path, &cap).await.map(|_| ()).map_err(|e| format!("{e:#}"))
-                    })
-                    .map(Msg::Sent)
-                }))
+                }
+                self.add_attachments(paths);
+                operation::focus(COMPOSER)
             }
             Msg::Sent(r) => {
                 if let Err(e) = r {
@@ -1210,12 +1377,52 @@ impl App {
         } else {
             format!("Escrever para {} (entrega quando ficar online)", f.nick)
         };
-        let can_send = !self.composer.trim().is_empty();
+        let can_send = !self.composer.trim().is_empty() || !self.attachments.is_empty();
+        let placeholder = if self.attachments.is_empty() {
+            placeholder
+        } else {
+            "Adicionar uma legenda (Enter envia, Esc cancela)".to_string()
+        };
+        let tray: Element<_> = if self.attachments.is_empty() {
+            space().into()
+        } else {
+            let mut items = row![].spacing(10);
+            for (i, a) in self.attachments.iter().enumerate() {
+                let preview: Element<_> = match &a.thumb {
+                    Some((h, w, hh)) => container(image(h.clone()).width(*w).height(*hh).border_radius(8.0))
+                        .center_x(150)
+                        .height(110)
+                        .into(),
+                    None => container(icon(&ICONS.file, 40.0, ACCENT)).center_x(150).center_y(110).into(),
+                };
+                let remove = button(icon(&ICONS.trash, 14.0, BAD))
+                    .padding(6)
+                    .style(round_btn)
+                    .on_press(Msg::RemoveAttachment(i));
+                items = items.push(
+                    container(column![
+                        stack![preview, container(remove).width(150).align_x(alignment::Horizontal::Right)],
+                        text(a.name.clone()).size(12).font(MEDIUM).wrapping(text::Wrapping::None),
+                        text(ui::human_size(a.size)).size(11).color(FAINT),
+                    ]
+                    .spacing(4)
+                    .width(150))
+                    .padding(8)
+                    .style(card),
+                );
+            }
+            scrollable(items)
+                .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(4).scroller_width(4)))
+                .style(scroll)
+                .into()
+        };
         let composer = container(
+            column![
+            tray,
             row![
                 tooltip(
                     button(icon(&ICONS.paperclip, 20.0, MUTED)).padding(8).style(btn_ghost).on_press(Msg::Attach),
-                    container(text("Enviar arquivo (ou arraste para a janela)").size(12)).padding([5, 9]).style(toast),
+                    container(text("Enviar arquivo (ou arraste para a janela, ou Ctrl+V)").size(12)).padding([5, 9]).style(toast),
                     tooltip::Position::Top,
                 ),
                 text_input(&placeholder, &self.composer)
@@ -1232,8 +1439,10 @@ impl App {
             ]
             .spacing(6)
             .align_y(Alignment::Center),
+            ]
+            .spacing(8),
         )
-        .padding([4, 8])
+        .padding(if self.attachments.is_empty() { iced::Padding::from([4, 8]) } else { iced::Padding::from([10, 10]) })
         .style(style::composer);
 
         column![
