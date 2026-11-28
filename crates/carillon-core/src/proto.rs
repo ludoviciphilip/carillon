@@ -8,11 +8,16 @@ use anyhow::{Result, bail};
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 
-use crate::identity::{DeviceCert, Revocation};
+use crate::{
+    guild::{ChannelId, GuildId, InviteId, Signed},
+    identity::{DeviceCert, Revocation},
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const ALPN: &[u8] = b"carillon/2";
-pub const PROTO_VERSION: u32 = 2;
+/// 3 = guildas. O ALPN continua `carillon/2`: quadros desconhecidos são
+/// ignorados, então versões vizinhas conversam.
+pub const PROTO_VERSION: u32 = 3;
 
 pub const STREAM_CONTROL: u8 = 1;
 pub const STREAM_FILE: u8 = 2;
@@ -67,6 +72,14 @@ pub enum Wire {
     Delete { id: MsgId },
     /// Está digitando.
     Typing,
+    // ----- guildas (só acrescentar daqui para baixo) -----
+    /// "Destes aparelhos, tenho até tal evento": o outro manda o que falta.
+    GuildSync { guild: GuildId, have: Vec<([u8; 32], u64)> },
+    GuildEvents { guild: GuildId, events: Vec<Signed> },
+    /// Quem tem um convite pede para entrar (recebe a guilda inteira).
+    JoinRequest { guild: GuildId, invite: InviteId },
+    JoinReply { guild: GuildId, ok: bool, reason: String },
+    GuildTyping { guild: GuildId, channel: ChannelId },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +108,21 @@ pub async fn write_frame<T: Serialize>(s: &mut SendStream, v: &T) -> Result<()> 
     s.write_u32(buf.len() as u32).await?;
     s.write_all(&buf).await?;
     Ok(())
+}
+
+/// Lê um quadro cru (`Ok(None)` no fim do stream).
+pub async fn read_raw(r: &mut RecvStream) -> Result<Option<Vec<u8>>> {
+    let len = match r.read_u32().await {
+        Ok(l) => l as usize,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if len > MAX_FRAME {
+        bail!("quadro grande demais ({len} bytes)");
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).await?;
+    Ok(Some(buf))
 }
 
 /// `Ok(None)` quando o stream terminou de forma limpa.

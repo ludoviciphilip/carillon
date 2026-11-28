@@ -31,6 +31,14 @@ fn is_n0_relay(u: &RelayUrl) -> bool {
 impl Invite {
     pub fn encode(&self) -> String {
         let mut b = vec![2u8];
+        self.write(&mut b);
+        let crc = crc16(&b);
+        b.extend_from_slice(&crc.to_be_bytes());
+        format!("{PREFIX}{}", base32_encode(&b))
+    }
+
+    /// Corpo binário (sem versão nem CRC), também usado dentro do convite de servidor.
+    fn write(&self, b: &mut Vec<u8>) {
         b.extend_from_slice(self.addr.id.as_bytes());
         match &self.user {
             Some(u) => b.extend_from_slice(u.as_bytes()),
@@ -64,14 +72,14 @@ impl Invite {
         let n = nick.len().min(64);
         b.push(n as u8);
         b.extend_from_slice(&nick[..n]);
-        let crc = crc16(&b);
-        b.extend_from_slice(&crc.to_be_bytes());
-        format!("{PREFIX}{}", base32_encode(&b))
     }
 
     pub fn decode(s: &str) -> Result<Self> {
         let s: String = s.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
         let s = s.to_ascii_uppercase();
+        if s.starts_with(GUILD_PREFIX) {
+            bail!("isso é um convite de guilda: use \"Entrar numa guilda\" (o + na barra da esquerda)");
+        }
         let Some(body) = s.strip_prefix(PREFIX) else {
             bail!("o código precisa começar com {PREFIX}");
         };
@@ -85,6 +93,10 @@ impl Invite {
         let mut r = Reader { b: data, i: 0 };
         let ver = r.u8()?;
         ensure!(ver == 1 || ver == 2, "código de uma versão mais nova do Carillon: atualize o app");
+        Self::read(&mut r, ver)
+    }
+
+    fn read(r: &mut Reader, ver: u8) -> Result<Self> {
         let id = EndpointId::from_bytes(r.take(32)?.try_into()?)?;
         let user = if ver >= 2 {
             let u: [u8; 32] = r.take(32)?.try_into()?;
@@ -111,6 +123,69 @@ impl Invite {
         let nl = r.u8()? as usize;
         let nick = String::from_utf8_lossy(r.take(nl)?).into_owned();
         Ok(Invite { addr, user, nick })
+    }
+}
+
+const GUILD_PREFIX: &str = "SRV";
+
+/// Convite de guilda: `SRV` + base32(versão, servidor, convite, nome,
+/// aparelho de quem convidou com endereços, outros membros só pelo ID).
+#[derive(Debug, Clone)]
+pub struct GuildInvite {
+    pub guild: crate::guild::GuildId,
+    pub invite: crate::guild::InviteId,
+    pub name: String,
+    pub peer: Invite,
+    /// Outros aparelhos que podem atender (achados pelo ID, via relay/DNS).
+    pub extra: Vec<EndpointId>,
+}
+
+impl GuildInvite {
+    pub fn encode(&self) -> String {
+        let mut b = vec![1u8];
+        b.extend_from_slice(&self.guild);
+        b.extend_from_slice(&self.invite);
+        let name = self.name.as_bytes();
+        let n = name.len().min(64);
+        b.push(n as u8);
+        b.extend_from_slice(&name[..n]);
+        self.peer.write(&mut b);
+        let extra: Vec<&EndpointId> = self.extra.iter().take(3).collect();
+        b.push(extra.len() as u8);
+        for e in extra {
+            b.extend_from_slice(e.as_bytes());
+        }
+        let crc = crc16(&b);
+        b.extend_from_slice(&crc.to_be_bytes());
+        format!("{GUILD_PREFIX}{}", base32_encode(&b))
+    }
+
+    pub fn decode(s: &str) -> Result<Self> {
+        let s: String = s.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+        let s = s.to_ascii_uppercase();
+        let Some(body) = s.strip_prefix(GUILD_PREFIX) else {
+            if s.starts_with(PREFIX) {
+                bail!("isso é um código de amizade: use \"Adicionar amigo\"");
+            }
+            bail!("o convite precisa começar com {GUILD_PREFIX}");
+        };
+        let b = base32_decode(body)?;
+        ensure!(b.len() > 3, "convite curto demais");
+        let (data, crc) = b.split_at(b.len() - 2);
+        ensure!(crc16(data).to_be_bytes() == crc, "convite corrompido (confira se copiou inteiro)");
+        let mut r = Reader { b: data, i: 0 };
+        ensure!(r.u8()? == 1, "convite de uma versão mais nova do Carillon: atualize o app");
+        let guild: [u8; 32] = r.take(32)?.try_into()?;
+        let invite: [u8; 16] = r.take(16)?.try_into()?;
+        let nl = r.u8()? as usize;
+        let name = String::from_utf8_lossy(r.take(nl)?).into_owned();
+        let peer = Invite::read(&mut r, 2)?;
+        let n = r.u8()?;
+        let mut extra = Vec::new();
+        for _ in 0..n {
+            extra.push(EndpointId::from_bytes(r.take(32)?.try_into()?)?);
+        }
+        Ok(GuildInvite { guild, invite, name, peer, extra })
     }
 }
 

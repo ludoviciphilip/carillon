@@ -189,6 +189,8 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path).with_context(|| format!("abrindo {}", path.display()))?;
         db.execute_batch(SCHEMA)?;
+        db.execute_batch(crate::guild::SCHEMA)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS revocations (user BLOB PRIMARY KEY, not_before INTEGER NOT NULL);")?;
         // colunas novas em bancos antigos
         let _ = db.execute("ALTER TABLE friends ADD COLUMN not_before INTEGER NOT NULL DEFAULT 0", []);
         // amizades da fase 1 (chave = aparelho): vira um aparelho sem conta
@@ -200,6 +202,10 @@ impl Store {
             [],
         )?;
         Ok(Store { db: Mutex::new(db) })
+    }
+
+    pub(crate) fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db.lock().unwrap()
     }
 
     pub fn kv_get(&self, k: &str) -> Result<Option<Vec<u8>>> {
@@ -388,15 +394,26 @@ impl Store {
             "UPDATE friends SET not_before = MAX(not_before, ?2) WHERE id = ?1",
             params![user.as_bytes().as_slice(), not_before],
         )?;
+        db.execute(
+            "INSERT INTO revocations (user, not_before) VALUES (?1, ?2)
+             ON CONFLICT(user) DO UPDATE SET not_before = MAX(revocations.not_before, excluded.not_before)",
+            params![user.as_bytes().as_slice(), not_before],
+        )?;
         Ok(())
     }
 
+    /// Certificados emitidos antes disto não valem (vale para amigos e membros de servidores).
     pub fn not_before(&self, user: &EndpointId) -> Result<i64> {
         let db = self.db.lock().unwrap();
-        Ok(db
+        let f: i64 = db
             .query_row("SELECT not_before FROM friends WHERE id = ?1", [user.as_bytes().as_slice()], |r| r.get(0))
             .optional()?
-            .unwrap_or(0))
+            .unwrap_or(0);
+        let r: i64 = db
+            .query_row("SELECT not_before FROM revocations WHERE user = ?1", [user.as_bytes().as_slice()], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0);
+        Ok(f.max(r))
     }
 
     // ---------- entrega por aparelho ----------

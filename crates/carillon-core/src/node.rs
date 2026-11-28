@@ -34,6 +34,9 @@ use crate::{
     store::{Friend, FriendState, Message, MsgStatus, Store, now_ms},
 };
 
+#[path = "node_guild.rs"]
+mod node_guild;
+
 /// Imagens até este tamanho são baixadas sozinhas para aparecer no chat.
 pub const AUTO_DOWNLOAD_IMAGE: u64 = 12 * 1024 * 1024;
 /// Quantas mensagens um aparelho novo recebe de histórico.
@@ -82,6 +85,14 @@ pub enum Event {
     /// Algo suspeito (cópia do aparelho, aparelho revogado...).
     Security(String),
     Notice(String),
+    /// Guilda criada/alterada (canais, cargos, membros...).
+    Guild { id: crate::guild::GuildId },
+    GuildMessage { guild: crate::guild::GuildId, channel: crate::guild::ChannelId, id: MsgId, new: bool },
+    GuildTyping { guild: crate::guild::GuildId, channel: crate::guild::ChannelId, user: UserId },
+    /// Resultado de `join_guild`: (guilda, nome) ou motivo.
+    Joined(Result<(crate::guild::GuildId, String), String>),
+    /// Saí da guilda (expulso, banido, dissolvida; `reason` vazio = saí eu).
+    GuildGone { id: crate::guild::GuildId, name: String, reason: String },
 }
 
 #[derive(Clone)]
@@ -104,6 +115,12 @@ impl Session {
 
 struct Inner {
     ep: Endpoint,
+    key: SecretKey,
+    guilds: Mutex<HashMap<crate::guild::GuildId, Arc<crate::guild::GuildState>>>,
+    joins: Mutex<HashMap<crate::guild::GuildId, node_guild::PendingJoin>>,
+    /// Aparelhos de fora que apresentaram convite válido.
+    guests: Mutex<HashMap<DeviceId, HashSet<crate::guild::GuildId>>>,
+    gtyping_sent: Mutex<HashMap<(crate::guild::GuildId, crate::guild::ChannelId), Instant>>,
     store: Store,
     cfg: Config,
     no_relay: bool,
@@ -182,6 +199,7 @@ impl Node {
                 Endpoint::builder(presets::N0)
             }
         };
+        let device_key = key.clone();
         let mut bound = None;
         for port in candidates {
             let b = builder(no_relay)
@@ -213,6 +231,11 @@ impl Node {
         let node = Node {
             inner: Arc::new(Inner {
                 ep,
+                key: device_key,
+                guilds: Default::default(),
+                joins: Default::default(),
+                guests: Default::default(),
+                gtyping_sent: Default::default(),
                 store,
                 cfg,
                 no_relay,
@@ -435,6 +458,7 @@ impl Node {
             me.1.clone()
         };
         self.broadcast_all(Wire::Profile { nick, avatar });
+        self.guild_profile_changed();
         Ok(())
     }
 
@@ -559,20 +583,7 @@ impl Node {
 
     /// Calcula o hash (pode demorar em arquivos grandes) e envia a oferta.
     pub async fn send_file(&self, peer: &UserId, path: PathBuf, caption: &str) -> Result<MsgId> {
-        let meta = tokio::task::spawn_blocking({
-            let path = path.clone();
-            move || -> Result<FileMeta> {
-                let size = std::fs::metadata(&path)?.len();
-                let mut h = blake3::Hasher::new();
-                h.update_mmap_rayon_free(&path)?;
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "arquivo".into());
-                Ok(FileMeta { name, size, hash: *h.finalize().as_bytes() })
-            }
-        })
-        .await??;
+        let meta = file_meta(path.clone()).await?;
         self.send(peer, caption.trim().to_string(), Some(meta), Some(path.to_string_lossy().into_owned()))
     }
 
@@ -636,12 +647,18 @@ impl Node {
 
     /// Baixa (ou copia, se já estiver em cache) o arquivo para a pasta de downloads.
     pub fn save_file(&self, id: &MsgId) -> Result<()> {
-        let m = self.message(id).ok_or_else(|| anyhow!("mensagem não existe"))?;
-        let meta = m.file.clone().ok_or_else(|| anyhow!("sem arquivo"))?;
-        if let Some(p) = &m.file_path
+        let (meta, file_path, outgoing) = if let Some(m) = self.message(id) {
+            (m.file.clone(), m.file_path.clone(), m.outgoing)
+        } else if let Some(m) = self.guild_message(id) {
+            (m.file.clone(), m.file_path.clone(), Some(m.author) == self.user_id())
+        } else {
+            bail!("mensagem não existe")
+        };
+        let meta = meta.ok_or_else(|| anyhow!("sem arquivo"))?;
+        if let Some(p) = &file_path
             && Path::new(p).exists()
         {
-            if m.outgoing || Path::new(p).starts_with(&self.inner.cfg.downloads_dir) {
+            if outgoing || Path::new(p).starts_with(&self.inner.cfg.downloads_dir) {
                 self.emit(Event::FileSaved { id: *id, path: p.into() });
                 return Ok(());
             }
@@ -759,6 +776,10 @@ impl Node {
                 }
                 targets.extend(st.devices_of(&f.id).unwrap_or_default().into_iter().map(|d| d.device));
             }
+            targets.extend(self.guild_dial_targets());
+            self.expire_joins();
+            targets.sort();
+            targets.dedup();
             let live: HashSet<DeviceId> = self
                 .inner
                 .sessions
@@ -941,7 +962,7 @@ impl Node {
         let their_nick: String = their_nick.chars().take(32).collect();
         let their_avatar = if their_avatar.len() <= 256 * 1024 { their_avatar } else { Vec::new() };
         let state = self.friend(&user).map(|f| f.state);
-        if state.is_some() {
+        if state.is_some() || self.shares_guild(&user) || self.join_target(&device) {
             st.upsert_device(&device, Some(&user), Some(&cert.name), their_code.as_deref(), Some(cert.issued_at))?;
             st.touch_device(&device)?;
         } else {
@@ -988,6 +1009,7 @@ impl Node {
             }
             _ => {}
         }
+        self.guild_session_start(&sess);
 
         // streams de arquivo
         {
@@ -1012,17 +1034,24 @@ impl Node {
         let res = async {
             loop {
                 // Desconhecido sem pedido de amizade: não fica pendurado.
-                let known = self.friend(&user).is_some();
+                let known = self.friend(&user).is_some()
+                    || self.shares_guild(&user)
+                    || self.join_target(&device)
+                    || self.is_guest(&device);
                 let frame = if known {
-                    read_frame::<Wire>(&mut recv).await?
+                    proto::read_raw(&mut recv).await?
                 } else {
-                    match tokio::time::timeout(Duration::from_secs(20), read_frame::<Wire>(&mut recv)).await {
+                    match tokio::time::timeout(Duration::from_secs(20), proto::read_raw(&mut recv)).await {
                         Ok(f) => f?,
                         Err(_) => None,
                     }
                 };
-                let Some(w) = frame else { break };
-                self.handle(&ctx, w, &sess);
+                let Some(raw) = frame else { break };
+                // quadro de uma versão mais nova: ignora em vez de derrubar
+                match postcard::from_bytes::<Wire>(&raw) {
+                    Ok(w) => self.handle(&ctx, w, &sess),
+                    Err(e) => debug!("quadro desconhecido ignorado: {e}"),
+                }
             }
             anyhow::Ok(())
         }
@@ -1038,6 +1067,7 @@ impl Node {
             }
         };
         conn.close(0u32.into(), b"fim");
+        self.inner.guests.lock().unwrap().remove(&device);
         if removed {
             let _ = st.touch_seen(&user);
             let _ = st.touch_device(&device);
@@ -1267,6 +1297,11 @@ impl Node {
                     self.emit(Event::History { peer, count });
                 }
             }
+            w @ (Wire::GuildSync { .. }
+            | Wire::GuildEvents { .. }
+            | Wire::JoinRequest { .. }
+            | Wire::JoinReply { .. }
+            | Wire::GuildTyping { .. }) => self.handle_guild(w, s),
             Wire::CloneWarning => {
                 self.emit(Event::Security(
                     "Um amigo viu duas cópias deste aparelho online ao mesmo tempo. Se você não abriu o Carillon em outro PC com um backup, alguém pode ter copiado sua conta: use \"Revogar outros aparelhos\" nas Configurações.".into(),
@@ -1300,11 +1335,21 @@ impl Node {
     /// os próprios arquivos).
     async fn serve_file(&self, user: UserId, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
         let req: FileRequest = read_frame(&mut recv).await?.context("pedido vazio")?;
-        let m = self.message(&req.id).context("arquivo desconhecido")?;
-        if m.peer != user || m.deleted || self.friend(&user).map(|f| f.state) != Some(FriendState::Friend) {
-            bail!("sem permissão");
-        }
-        let path = m.file_path.context("sem caminho")?;
+        let path = if let Some(m) = self.message(&req.id) {
+            if m.peer != user || m.deleted || self.friend(&user).map(|f| f.state) != Some(FriendState::Friend) {
+                bail!("sem permissão");
+            }
+            m.file_path.context("sem caminho")?
+        } else {
+            let m = self.guild_message(&req.id).context("arquivo desconhecido")?;
+            let ok = !m.deleted
+                && self.inner.store.guild_joined(&m.guild).unwrap_or(false)
+                && self.guild(&m.guild).is_some_and(|s| s.is_member(&user));
+            if !ok {
+                bail!("sem permissão");
+            }
+            m.file_path.filter(|p| Path::new(p).exists()).context("não tenho esse arquivo")?
+        };
         let mut f = tokio::fs::File::open(&path).await?;
         let len = f.metadata().await?.len();
         send.write_u64(len).await?;
@@ -1326,18 +1371,46 @@ impl Node {
         self.inner.transfers.lock().unwrap().remove(&id);
         if let Some(m) = self.message(&id) {
             self.emit(Event::Message { peer: m.peer, id, new: false });
+        } else if let Some(m) = self.guild_message(&id) {
+            self.emit(Event::GuildMessage { guild: m.guild, channel: m.channel, id, new: false });
         }
         res
     }
 
     async fn download_inner(&self, id: MsgId, dir: PathBuf) -> Result<()> {
-        let m = self.message(&id).context("mensagem não existe")?;
-        let meta = m.file.clone().context("sem arquivo")?;
-        let s = self
-            .sessions_of(&m.peer)
-            .into_iter()
-            .max_by_key(|s| s.since)
-            .context("o amigo está offline")?;
+        let (meta, sessions, guild) = if let Some(m) = self.message(&id) {
+            let mut v = self.sessions_of(&m.peer);
+            v.sort_by_key(|s| std::cmp::Reverse(s.since));
+            (m.file.clone(), v, false)
+        } else {
+            let m = self.guild_message(&id).context("mensagem não existe")?;
+            (m.file.clone(), self.guild_file_sessions(&m), true)
+        };
+        let meta = meta.context("sem arquivo")?;
+        if sessions.is_empty() {
+            bail!(if guild { "ninguém que tem o arquivo está online" } else { "o amigo está offline" });
+        }
+        let mut last = anyhow!("ninguém tinha o arquivo");
+        for s in sessions {
+            match self.fetch_from(&s, id, &meta, &dir).await {
+                Ok(dest) => {
+                    if guild {
+                        self.inner.store.gmsg_set_file_path(&id, &dest.to_string_lossy())?;
+                    } else {
+                        self.inner.store.set_file_path(&id, &dest.to_string_lossy())?;
+                    }
+                    if !dir.ends_with("media") {
+                        self.emit(Event::FileSaved { id, path: dest });
+                    }
+                    return Ok(());
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    async fn fetch_from(&self, s: &Session, id: MsgId, meta: &FileMeta, dir: &Path) -> Result<PathBuf> {
         let (mut send, mut recv) = s.conn.open_bi().await?;
         send.write_u8(STREAM_FILE).await?;
         write_frame(&mut send, &FileRequest { id, offset: 0 }).await?;
@@ -1377,11 +1450,7 @@ impl Node {
             bail!("arquivo chegou corrompido");
         }
         tokio::fs::rename(&part, &dest).await?;
-        self.inner.store.set_file_path(&id, &dest.to_string_lossy())?;
-        if !dir.ends_with("media") {
-            self.emit(Event::FileSaved { id, path: dest });
-        }
-        Ok(())
+        Ok(dest)
     }
 }
 
@@ -1408,6 +1477,21 @@ impl HasherExt for blake3::Hasher {
             self.update(&buf[..n]);
         }
     }
+}
+
+/// Nome, tamanho e hash BLAKE3 (em thread separada: arquivos grandes demoram).
+pub(crate) async fn file_meta(path: PathBuf) -> Result<FileMeta> {
+    tokio::task::spawn_blocking(move || -> Result<FileMeta> {
+        let size = std::fs::metadata(&path)?.len();
+        let mut h = blake3::Hasher::new();
+        h.update_mmap_rayon_free(&path)?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "arquivo".into());
+        Ok(FileMeta { name, size, hash: *h.finalize().as_bytes() })
+    })
+    .await?
 }
 
 pub fn is_image(name: &str) -> bool {

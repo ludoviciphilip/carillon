@@ -2,6 +2,7 @@
 
 pub mod backup;
 pub mod code;
+pub mod guild;
 pub mod identity;
 pub mod node;
 pub mod proto;
