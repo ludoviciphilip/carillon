@@ -277,12 +277,35 @@ async fn main() -> anyhow::Result<()> {
                         let n = node.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_secs(2)).await;
-                            let v = carillon_core::PartyVideo {
+                            let music = std::env::var("BOT_PARTY_MUSIC").is_ok();
+                            let item = |id: String, title: String, artist: &str, dur: u64| carillon_core::PartyItem {
                                 id,
-                                title: std::env::var("BOT_PARTY_TITLE").unwrap_or_else(|_| "Vídeo de teste".into()),
-                                duration_ms: std::env::var("BOT_PARTY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(213_000),
+                                title,
+                                artist: artist.into(),
+                                duration_ms: dur,
+                                added_by: *n.user_id().unwrap().as_bytes(),
+                            };
+                            // BOT_PARTY_QUEUE="id|título|artista|ms;..." põe mais na fila
+                            let queue = std::env::var("BOT_PARTY_QUEUE")
+                                .unwrap_or_default()
+                                .split(';')
+                                .filter(|s| !s.is_empty())
+                                .filter_map(|s| {
+                                    let f: Vec<&str> = s.split('|').collect();
+                                    Some(item(f.first()?.to_string(), f.get(1).unwrap_or(&"").to_string(), f.get(2).unwrap_or(&""), f.get(3).and_then(|x| x.parse().ok()).unwrap_or(200_000)))
+                                })
+                                .collect();
+                            let v = carillon_core::PartyState {
+                                kind: if music { carillon_core::PartyKind::Music } else { carillon_core::PartyKind::Video },
+                                current: item(
+                                    id,
+                                    std::env::var("BOT_PARTY_TITLE").unwrap_or_else(|_| "Vídeo de teste".into()),
+                                    &std::env::var("BOT_PARTY_ARTIST").unwrap_or_default(),
+                                    std::env::var("BOT_PARTY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(213_000),
+                                ),
                                 playing: true,
-                                pos_ms: 30_000,
+                                pos_ms: std::env::var("BOT_PARTY_POS").ok().and_then(|s| s.parse().ok()).unwrap_or(30_000),
+                                queue,
                             };
                             eprintln!("assistir junto: {:?}", n.party_set(Some(v.clone())));
                             if std::env::var("BOT_PARTY_SCRIPT").is_ok() {
@@ -351,12 +374,35 @@ async fn main() -> anyhow::Result<()> {
                         let n = node.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_secs(2)).await;
-                            let v = carillon_core::PartyVideo {
+                            let music = std::env::var("BOT_PARTY_MUSIC").is_ok();
+                            let item = |id: String, title: String, artist: &str, dur: u64| carillon_core::PartyItem {
                                 id,
-                                title: std::env::var("BOT_PARTY_TITLE").unwrap_or_else(|_| "Vídeo de teste".into()),
-                                duration_ms: std::env::var("BOT_PARTY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(213_000),
+                                title,
+                                artist: artist.into(),
+                                duration_ms: dur,
+                                added_by: *n.user_id().unwrap().as_bytes(),
+                            };
+                            // BOT_PARTY_QUEUE="id|título|artista|ms;..." põe mais na fila
+                            let queue = std::env::var("BOT_PARTY_QUEUE")
+                                .unwrap_or_default()
+                                .split(';')
+                                .filter(|s| !s.is_empty())
+                                .filter_map(|s| {
+                                    let f: Vec<&str> = s.split('|').collect();
+                                    Some(item(f.first()?.to_string(), f.get(1).unwrap_or(&"").to_string(), f.get(2).unwrap_or(&""), f.get(3).and_then(|x| x.parse().ok()).unwrap_or(200_000)))
+                                })
+                                .collect();
+                            let v = carillon_core::PartyState {
+                                kind: if music { carillon_core::PartyKind::Music } else { carillon_core::PartyKind::Video },
+                                current: item(
+                                    id,
+                                    std::env::var("BOT_PARTY_TITLE").unwrap_or_else(|_| "Vídeo de teste".into()),
+                                    &std::env::var("BOT_PARTY_ARTIST").unwrap_or_default(),
+                                    std::env::var("BOT_PARTY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(213_000),
+                                ),
                                 playing: true,
-                                pos_ms: 30_000,
+                                pos_ms: std::env::var("BOT_PARTY_POS").ok().and_then(|s| s.parse().ok()).unwrap_or(30_000),
+                                queue,
                             };
                             eprintln!("assistir junto: {:?}", n.party_set(Some(v.clone())));
                             if std::env::var("BOT_PARTY_SCRIPT").is_ok() {
@@ -423,12 +469,35 @@ async fn main() -> anyhow::Result<()> {
                         let n = node.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_secs(2)).await;
-                            let v = carillon_core::PartyVideo {
+                            let music = std::env::var("BOT_PARTY_MUSIC").is_ok();
+                            let item = |id: String, title: String, artist: &str, dur: u64| carillon_core::PartyItem {
                                 id,
-                                title: std::env::var("BOT_PARTY_TITLE").unwrap_or_else(|_| "Vídeo de teste".into()),
-                                duration_ms: std::env::var("BOT_PARTY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(213_000),
+                                title,
+                                artist: artist.into(),
+                                duration_ms: dur,
+                                added_by: *n.user_id().unwrap().as_bytes(),
+                            };
+                            // BOT_PARTY_QUEUE="id|título|artista|ms;..." põe mais na fila
+                            let queue = std::env::var("BOT_PARTY_QUEUE")
+                                .unwrap_or_default()
+                                .split(';')
+                                .filter(|s| !s.is_empty())
+                                .filter_map(|s| {
+                                    let f: Vec<&str> = s.split('|').collect();
+                                    Some(item(f.first()?.to_string(), f.get(1).unwrap_or(&"").to_string(), f.get(2).unwrap_or(&""), f.get(3).and_then(|x| x.parse().ok()).unwrap_or(200_000)))
+                                })
+                                .collect();
+                            let v = carillon_core::PartyState {
+                                kind: if music { carillon_core::PartyKind::Music } else { carillon_core::PartyKind::Video },
+                                current: item(
+                                    id,
+                                    std::env::var("BOT_PARTY_TITLE").unwrap_or_else(|_| "Vídeo de teste".into()),
+                                    &std::env::var("BOT_PARTY_ARTIST").unwrap_or_default(),
+                                    std::env::var("BOT_PARTY_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(213_000),
+                                ),
                                 playing: true,
-                                pos_ms: 30_000,
+                                pos_ms: std::env::var("BOT_PARTY_POS").ok().and_then(|s| s.parse().ok()).unwrap_or(30_000),
+                                queue,
                             };
                             eprintln!("assistir junto: {:?}", n.party_set(Some(v.clone())));
                             if std::env::var("BOT_PARTY_SCRIPT").is_ok() {

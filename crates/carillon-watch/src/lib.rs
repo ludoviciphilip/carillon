@@ -6,7 +6,9 @@
 //! DASH (WebM) decodificado aqui e entregue em PCM ao mixer da voz.
 
 pub mod fmp4;
+pub mod innertube;
 pub mod webm;
 pub mod player;
+pub mod search;
 
 pub use player::{AudioOut, Frame, Player, Resolved, Status, init, parse_id, resolve};

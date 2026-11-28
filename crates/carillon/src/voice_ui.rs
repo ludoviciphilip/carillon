@@ -219,6 +219,7 @@ impl App {
             VMsg::Join(room) | VMsg::Accept(room) => {
                 if n.voice_state().room == Some(room) {
                     self.sc.show_room = matches!(room, Room::Channel(..));
+                    self.pt.show_music = false;
                     return Task::none();
                 }
                 if n.voice_state().room.is_some() {
@@ -307,8 +308,9 @@ impl App {
                     && n.voice_state().room.is_some()
                 {
                     self.vc.shot_screen = true;
-                    self.pt.link = "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into();
-                    return self.update_party(crate::party_ui::PMsg::Open);
+                    self.pt.query = std::env::var("CARILLON_PARTY_QUERY").unwrap_or_else(|_| "lofi hip hop".into());
+                    let _ = self.update_party(crate::party_ui::PMsg::Open(carillon_core::PartyKind::Music));
+                    return self.update_party(crate::party_ui::PMsg::Search);
                 }
                 // capturas da câmera: abre a sala e liga a minha (fonte de teste)
                 if !self.vc.shot_screen
@@ -318,6 +320,7 @@ impl App {
                 {
                     self.vc.shot_screen = true;
                     self.sc.show_room = true;
+                    self.pt.show_music = false;
                     if view == "camera" {
                         return self.update_screen(crate::screen_ui::SMsg::Camera);
                     }
@@ -599,11 +602,13 @@ impl App {
                     .align_y(Alignment::Center),
                     row![
                         {
-                            let waiting = !self.pt.joined && self.node.as_ref().is_some_and(|n| n.party().is_some());
-                            if waiting {
+                            let st = self.node.as_ref().and_then(|n| n.party()).and_then(|p| p.state);
+                            let video = st.as_ref().is_some_and(|s| s.kind == carillon_core::PartyKind::Video);
+                            if video && !self.pt.joined {
                                 wide(&ICONS.play, "Entrar", true, Msg::P(crate::party_ui::PMsg::Join))
                             } else {
-                                wide(&ICONS.clapperboard, "Vídeo", self.pt.joined, Msg::P(crate::party_ui::PMsg::Open))
+                                let kind = st.map(|s| s.kind).unwrap_or(carillon_core::PartyKind::Music);
+                                wide(&ICONS.sparkles, "Atividades", self.party_in(), Msg::P(crate::party_ui::PMsg::Open(kind)))
                             }
                         },
                         wide(if cam { &ICONS.video } else { &ICONS.video_off }, "Câmera", cam, Msg::S(crate::screen_ui::SMsg::Camera)),
@@ -615,6 +620,10 @@ impl App {
                         ),
                     ]
                     .spacing(8),
+                    match self.music_mini() {
+                        Some(m) => m,
+                        None => space().into(),
+                    },
                 ]
                 .spacing(8),
             )
@@ -764,6 +773,10 @@ impl App {
                         Some(b) => b,
                         None => space().into(),
                     },
+                    match self.music_mini() {
+                        Some(m) => container(m).max_width(420).into(),
+                        None => Element::from(space()),
+                    },
                     row![
                         round(if st.muted || st.deaf { &ICONS.mic_off } else { &ICONS.mic }, if st.muted || st.deaf { BAD } else { TEXT }, VMsg::Mute, false),
                         round(if st.deaf { &ICONS.headphone_off } else { &ICONS.headphones }, if st.deaf { BAD } else { TEXT }, VMsg::Deaf, false),
@@ -775,10 +788,10 @@ impl App {
                                 .on_press(Msg::S(crate::screen_ui::SMsg::Camera))
                         },
                         share_btn,
-                        button(container(icon(&ICONS.clapperboard, 20.0, TEXT)).center(44))
+                        button(container(icon(&ICONS.sparkles, 20.0, TEXT)).center(44))
                             .padding(0)
                             .style(btn_secondary)
-                            .on_press(Msg::P(crate::party_ui::PMsg::Open)),
+                            .on_press(Msg::P(crate::party_ui::PMsg::Open(carillon_core::PartyKind::Music))),
                         round(&ICONS.phone_off, TEXT, VMsg::Leave, true),
                     ]
                     .spacing(12)

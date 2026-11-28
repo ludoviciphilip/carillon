@@ -583,6 +583,7 @@ impl App {
 
     fn open_view(&mut self, v: View) -> Task<Msg> {
         self.sc.show_room = false;
+        self.pt.show_music = false;
         if self.view != Some(v) {
             // Anexos não "vazam" para outra conversa.
             for a in self.attachments.drain(..) {
@@ -762,7 +763,7 @@ impl App {
                     ]);
                 }
                 if let Ok(v) = std::env::var("CARILLON_START_VIEW")
-                    && (v == "voice" || v == "voice-vol" || v.starts_with("screen") || v.starts_with("camera") || v.starts_with("party"))
+                    && (v == "voice" || v == "voice-vol" || v.starts_with("screen") || v.starts_with("camera") || v.starts_with("party") || v == "music")
                     && let Some(s) = self.guilds.first().cloned()
                     && let Some(c) = s.channels.iter().find(|c| c.voice)
                 {
@@ -945,6 +946,7 @@ impl App {
             Msg::Node(e) => self.on_event(e),
             Msg::Tick => {
                 self.phone_tick();
+                let party = self.party_tick();
                 // teste: troca para o celular no meio da chamada (como alguém faria nas Configurações)
                 if let Ok(s) = std::env::var("CARILLON_TEST_SWITCH_PHONE")
                     && let Ok(s) = s.parse::<u64>()
@@ -978,7 +980,7 @@ impl App {
                         self.my_code = code;
                     }
                 }
-                Task::none()
+                party
             }
             Msg::Window(e) => {
                 match e {
@@ -1892,6 +1894,9 @@ impl App {
     fn main(&self) -> Element<'_, Msg> {
         if let Some(st) = self.stage().or_else(|| self.party_stage()) {
             return container(st).width(Length::Fill).height(Length::Fill).style(bg(MAIN)).into();
+        }
+        if let Some(m) = self.music_view() {
+            return container(m).width(Length::Fill).height(Length::Fill).style(bg(MAIN)).into();
         }
         if self.sc.show_room
             && let Some(n) = &self.node

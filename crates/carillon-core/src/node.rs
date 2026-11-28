@@ -44,7 +44,7 @@ mod node_screen;
 #[path = "node_party.rs"]
 mod node_party;
 pub use node_screen::{Live, MediaKind, ScreenInfo, ScreenSink, SendReport};
-pub use node_party::{Party, PartyVideo};
+pub use node_party::{PARTY_QUEUE_MAX, Party, PartyItem, PartyKind, PartyState, PartyVideo};
 
 /// Imagens até este tamanho são baixadas sozinhas para aparecer no chat.
 pub const AUTO_DOWNLOAD_IMAGE: u64 = 12 * 1024 * 1024;
@@ -1357,7 +1357,7 @@ impl Node {
             | Wire::CameraLive { .. }
             | Wire::CameraWatch { .. }
             | Wire::CameraKey) => self.handle_screen(w, s),
-            w @ Wire::Party { .. } => self.handle_party(w, s),
+            w @ (Wire::Party { .. } | Wire::Party2 { .. }) => self.handle_party(w, s),
             Wire::CloneWarning => {
                 self.emit(Event::Security(
                     "Um amigo viu duas cópias deste aparelho online ao mesmo tempo. Se você não abriu o Carillon em outro PC com um backup, alguém pode ter copiado sua conta: use \"Revogar outros aparelhos\" nas Configurações.".into(),

@@ -181,12 +181,28 @@ Os "servidores" do Discord, sem servidor nenhum:
   toca o vídeo no próprio PC** (até 1080p, nada passa pela conexão dos amigos); a sala só
   combina qual vídeo, tocando/pausado e em que ponto. Qualquer um pode pausar, pular ±10 s ou
   arrastar a barra, e vale para todos; quem chega depois entra no ponto certo.
-  - Sem navegador embutido: o [RustyPipe](https://codeberg.org/ThetaDev/rustypipe) acha as
-    faixas (DASH), o vídeo H.264 é decodificado pelo mesmo OpenH264 da tela e o áudio Opus
-    entra no mixer da voz (com volume próprio, e o cancelamento de eco também tira o som do
-    vídeo do microfone).
-  - Protocolo: `Wire::Party { room, rev, by, video }`; vale a maior revisão (desempate pela
-    conta), a posição é corrigida por metade do RTT.
+  - Sem navegador embutido: um cliente próprio da API interna do YouTube (`innertube.rs`,
+    cliente `VISIONOS`, sem JavaScript nem PO token) acha as faixas (DASH), o vídeo H.264 é
+    decodificado pelo mesmo OpenH264 da tela e o áudio Opus entra no mixer da voz (com volume
+    próprio, e o cancelamento de eco também tira o som do vídeo do microfone).
+  - Protocolo: `Wire::Party2 { room, rev, by, state }`; vale a maior revisão (desempate pela
+    conta), a posição é corrigida por metade do RTT. Para vídeos também vai o `Wire::Party`
+    antigo, que as versões 0.8/0.9 entendem.
+
+## Atividades: ouvir música junto e fila (fase 8)
+
+| Ouvindo junto | Buscar |
+|---|---|
+| ![](docs/ouvir-junto.png) | ![](docs/atividades.png) |
+
+- Botão **Atividades** no painel de voz: busca no **YouTube Music** (músicas) ou no YouTube
+  (vídeos), ou cola um link. ▶ toca agora; **+** põe na fila.
+- **Ouvir junto**: todo mundo na sala ouve, cada um no próprio PC (só o áudio Opus, nada de
+  vídeo), em sincronia. Um mini player fica no painel de voz (capa, pausar, próxima) e a tela
+  da música mostra a capa, a barra e a fila. "Sair" para de tocar só para você.
+- **Fila** (música e vídeo): qualquer um adiciona, sobe, tira ou pula. Quando a faixa acaba, a
+  próxima começa sozinha para todos (quem perceber primeiro avança; a revisão maior vale).
+  Até 100 itens.
 
 ## Celular como microfone, alto-falante e câmera (fase 7)
 

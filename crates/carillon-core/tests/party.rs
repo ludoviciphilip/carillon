@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use carillon_core::{Config, Event, Node, PartyVideo, Room, new_phrase};
+use carillon_core::{Config, Event, Node, PartyItem, PartyKind, PartyState, Room, new_phrase};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 fn cfg(dir: &tempfile::TempDir, name: &str) -> Config {
@@ -27,8 +27,12 @@ async fn until<F: FnMut() -> bool>(what: &str, mut f: F) {
     panic!("tempo esgotado: {what}");
 }
 
-fn video(playing: bool, pos_ms: u64) -> PartyVideo {
-    PartyVideo { id: "dQw4w9WgXcQ".into(), title: "Never Gonna Give You Up".into(), duration_ms: 213_000, playing, pos_ms }
+fn item(id: &str, dur: u64) -> PartyItem {
+    PartyItem { id: id.into(), title: format!("Faixa {id}"), artist: "Artista".into(), duration_ms: dur, added_by: [0; 32] }
+}
+
+fn video(playing: bool, pos_ms: u64) -> PartyState {
+    PartyState { kind: PartyKind::Video, current: item("dQw4w9WgXcQ", 213_000), playing, pos_ms, queue: vec![] }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -65,7 +69,7 @@ async fn assistir_junto() {
     a.party_set(Some(video(true, 10_000))).unwrap();
     until("Bruno vê o vídeo", || b.party().is_some()).await;
     let p = b.party().unwrap();
-    assert_eq!(p.video.as_ref().unwrap().id, "dQw4w9WgXcQ");
+    assert_eq!(p.state.as_ref().unwrap().current.id, "dQw4w9WgXcQ");
     assert_eq!(p.by, a.user_id().unwrap());
     tokio::time::sleep(Duration::from_millis(600)).await;
     let pos = b.party().unwrap().position();
@@ -81,7 +85,7 @@ async fn assistir_junto() {
     // Bruno pausa em 42 s: todo mundo para no mesmo ponto
     b.party_set(Some(video(false, 42_000))).unwrap();
     until("pausado para todos", || {
-        [&a, &c].iter().all(|n| n.party().is_some_and(|p| !p.video.as_ref().unwrap().playing && p.position() == 42_000))
+        [&a, &c].iter().all(|n| n.party().is_some_and(|p| !p.state.as_ref().unwrap().playing && p.position() == 42_000))
     })
     .await;
     // duas mudanças ao mesmo tempo: todos acabam no mesmo estado
@@ -90,6 +94,21 @@ async fn assistir_junto() {
     tokio::time::sleep(Duration::from_millis(800)).await;
     let ids: Vec<(u64, u64)> = [&a, &b, &c].iter().map(|n| n.party().map(|p| (p.rev, p.position() / 5000)).unwrap()).collect();
     assert!(ids.windows(2).all(|w| w[0] == w[1]), "convergiu: {ids:?}");
+
+    // música com fila: Bruno põe três faixas; Carla tira a do meio; Ana pula
+    let mut m = PartyState { kind: PartyKind::Music, current: item("aaaaaaaaaaa", 180_000), playing: true, pos_ms: 0, queue: vec![item("bbbbbbbbbbb", 200_000), item("ccccccccccc", 150_000)] };
+    b.party_set(Some(m.clone())).unwrap();
+    until("todos com a fila", || [&a, &c].iter().all(|n| n.party().and_then(|p| p.state).is_some_and(|s| s.kind == PartyKind::Music && s.queue.len() == 2))).await;
+    m = c.party().unwrap().now().unwrap();
+    m.queue.retain(|i| i.id != "bbbbbbbbbbb");
+    c.party_set(Some(m)).unwrap();
+    until("fila sem a do meio", || a.party().and_then(|p| p.state).is_some_and(|s| s.queue.len() == 1)).await;
+    let next = a.party().unwrap().now().unwrap().advanced().unwrap();
+    assert_eq!(next.current.id, "ccccccccccc");
+    assert!(next.queue.is_empty() && next.pos_ms == 0);
+    a.party_set(Some(next)).unwrap();
+    until("todos na próxima", || [&b, &c].iter().all(|n| n.party().and_then(|p| p.state).is_some_and(|s| s.current.id == "ccccccccccc"))).await;
+    assert!(b.party().unwrap().now().unwrap().advanced().is_none(), "fim da fila");
 
     // Carla sai: esquece; Ana encerra para todos
     c.voice_leave();

@@ -906,7 +906,7 @@ impl App {
                     round(if st.deaf { &ICONS.headphone_off } else { &ICONS.headphones }, if st.deaf { BAD } else { TEXT }, Msg::V(crate::voice_ui::VMsg::Deaf), false, "Ensurdecer"),
                     round(if cam { &ICONS.video } else { &ICONS.video_off }, if cam { GOOD } else { TEXT }, Msg::S(SMsg::Camera), false, "Câmera"),
                     round(if sharing { &ICONS.screen_off } else { &ICONS.screen_share }, if sharing { BAD } else { TEXT }, Msg::S(if sharing { SMsg::Stop } else { SMsg::Open }), false, "Compartilhar tela"),
-                    round(&ICONS.clapperboard, TEXT, Msg::P(crate::party_ui::PMsg::Open), false, "Assistir junto (YouTube)"),
+                    round(&ICONS.sparkles, TEXT, Msg::P(crate::party_ui::PMsg::Open(carillon_core::PartyKind::Music)), false, "Atividades: ouvir música e assistir vídeos juntos"),
                     round(&ICONS.phone_off, TEXT, Msg::V(crate::voice_ui::VMsg::Leave), true, "Sair da sala"),
                 ]
                 .spacing(12),

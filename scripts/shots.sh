@@ -17,6 +17,6 @@ for v in "$@"; do
   esac
   CARILLON_NO_RELAY=1 CARILLON_DATA_DIR="$data" CARILLON_DOWNLOADS="$D/luis-dl" \
   CARILLON_START_VIEW="$view" CARILLON_SCREENSHOT="$D/shot-$v.png" CARILLON_SCREENSHOT_DELAY=${DELAY:-6} \
-  CARILLON_EXIT_AFTER_SHOT=1 timeout 60 "$BIN" >/dev/null 2>&1 || echo "falhou: $v"
+  CARILLON_EXIT_AFTER_SHOT=1 timeout 60 "$BIN" >"$D/gui-$v.log" 2>&1 || echo "falhou: $v"
   echo "$D/shot-$v.png"
 done

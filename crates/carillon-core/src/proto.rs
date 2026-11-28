@@ -97,6 +97,8 @@ pub enum Wire {
     CameraKey,
     // ----- assistir junto -----
     Party { room: crate::node::Room, rev: u64, by: [u8; 32], video: Option<crate::node::PartyVideo> },
+    /// Atividade completa (vídeo ou música, com fila).
+    Party2 { room: crate::node::Room, rev: u64, by: [u8; 32], state: Option<crate::node::PartyState> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

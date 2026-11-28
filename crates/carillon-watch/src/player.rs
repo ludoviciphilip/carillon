@@ -34,23 +34,20 @@ pub fn init(dir: PathBuf) {
     let _ = STORAGE.set(dir);
 }
 
-fn yt() -> &'static rustypipe::client::RustyPipe {
-    static C: OnceLock<rustypipe::client::RustyPipe> = OnceLock::new();
-    C.get_or_init(|| {
-        let mut b = rustypipe::client::RustyPipe::builder();
-        if let Some(d) = STORAGE.get() {
-            let _ = std::fs::create_dir_all(d);
-            b = b.storage_dir(d);
-        } else {
-            b = b.no_storage();
-        }
-        b.build().expect("cliente do YouTube")
-    })
+pub(crate) fn storage() -> Option<PathBuf> {
+    STORAGE.get().cloned()
 }
 
-fn http() -> &'static reqwest::Client {
+/// HTTP compartilhado. O User-Agent é o do cliente que gerou as URLs (o YouTube confere).
+pub(crate) fn http() -> &'static reqwest::Client {
     static C: OnceLock<reqwest::Client> = OnceLock::new();
-    C.get_or_init(|| reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).build().expect("http"))
+    C.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .user_agent(crate::innertube::PLAY_UA)
+            .build()
+            .expect("http")
+    })
 }
 
 /// Roda no runtime fixo e espera (de qualquer thread fora do tokio).
@@ -111,44 +108,38 @@ pub struct Resolved {
     pub width: u32,
     pub height: u32,
     pub fps: u8,
-    pub video: Track,
+    /// None = só áudio (música).
+    pub video: Option<Track>,
     pub audio: Track,
 }
 
 /// Procura o vídeo e escolhe as faixas (H.264 até `max_h`, Opus de melhor qualidade).
+/// `max_h == 0` = só o áudio (música).
 pub fn resolve(id: &str, max_h: u32) -> Result<Resolved> {
     let id = id.to_string();
     block(async move {
-        let p = yt().query().player(&id).await.map_err(|e| anyhow!("YouTube: {e}"))?;
-        let mut vids: Vec<_> = p
-            .video_only_streams
-            .iter()
-            .filter(|v| matches!(v.codec, rustypipe::model::VideoCodec::Avc1) && v.height <= max_h && v.init_range.is_some() && v.index_range.is_some())
-            .collect();
+        let p = crate::innertube::player(&id).await?;
+        let mut vids: Vec<_> = p.formats.iter().filter(|v| v.is_h264() && v.height <= max_h && v.init.is_some() && v.index.is_some()).collect();
         // maior resolução; na mesma resolução prefere até 30 fps (60 fps em 1080p pesa)
         vids.sort_by_key(|v| (v.height, v.fps <= 30, v.bitrate));
-        let v = vids.last().context("este vídeo não tem uma versão em H.264 que o Carillon consiga tocar")?;
-        let mut auds: Vec<_> = p
-            .audio_streams
-            .iter()
-            .filter(|a| matches!(a.codec, rustypipe::model::AudioCodec::Opus) && a.init_range.is_some() && a.index_range.is_some())
-            .collect();
+        let v = if max_h == 0 { None } else { Some(*vids.last().context("este vídeo não tem uma versão em H.264 que o Carillon consiga tocar")?) };
+        let mut auds: Vec<_> = p.formats.iter().filter(|a| a.is_opus() && a.init.is_some() && a.index.is_some()).collect();
         auds.sort_by_key(|a| a.bitrate);
         let a = auds.last().context("este vídeo não tem áudio Opus")?;
-        let r = |x: &Option<std::ops::Range<u32>>| {
-            let x = x.clone().unwrap();
-            x.start as u64..=x.end as u64
+        let r = |x: &Option<(u64, u64)>| {
+            let (s, e) = x.unwrap();
+            s..=e
         };
         Ok(Resolved {
             id: id.clone(),
-            title: p.details.name.clone().unwrap_or_default(),
-            channel: p.details.channel_name.clone().unwrap_or_default(),
-            duration_ms: p.details.duration as u64 * 1000,
-            width: v.width,
-            height: v.height,
-            fps: v.fps,
-            video: Track { url: v.url.clone(), init: r(&v.init_range), index: r(&v.index_range), size: v.size.unwrap_or(0) },
-            audio: Track { url: a.url.clone(), init: r(&a.init_range), index: r(&a.index_range), size: a.size },
+            title: p.title.clone(),
+            channel: p.author.clone(),
+            duration_ms: p.duration_ms,
+            width: v.map_or(0, |v| v.width),
+            height: v.map_or(0, |v| v.height),
+            fps: v.map_or(0, |v| v.fps),
+            video: v.map(|v| Track { url: v.url.clone(), init: r(&v.init), index: r(&v.index), size: v.size }),
+            audio: Track { url: a.url.clone(), init: r(&a.init), index: r(&a.index), size: a.size },
         })
     })
 }
@@ -162,7 +153,12 @@ async fn fetch(url: &str, r: RangeInclusive<u64>) -> Result<Vec<u8>> {
                 Ok(b) => return Ok(b.to_vec()),
                 Err(e) => last = Some(anyhow!("{e}")),
             },
-            Ok(resp) => last = Some(anyhow!("HTTP {}", resp.status())),
+            Ok(resp) => {
+                let client = url.split(['?', '&']).find(|p| p.starts_with("c=")).unwrap_or("c=?");
+                let itag = url.split(['?', '&']).find(|p| p.starts_with("itag=")).unwrap_or("itag=?");
+                tracing::debug!("assistir: HTTP {} em {client} {itag} bytes={}-{}", resp.status(), r.start(), r.end());
+                last = Some(anyhow!("HTTP {}", resp.status()))
+            }
             Err(e) => last = Some(anyhow!("{e}")),
         }
         tokio::time::sleep(Duration::from_millis(300 * (attempt + 1))).await;
@@ -224,6 +220,7 @@ struct Shared {
     error: Mutex<Option<String>>,
     video_done: AtomicBool,
     duration: i64,
+    audio_only: bool,
 }
 
 pub struct Player {
@@ -246,6 +243,7 @@ impl Player {
             error: Mutex::new(None),
             video_done: AtomicBool::new(false),
             duration: media.duration_ms as i64,
+            audio_only: media.video.is_none(),
         });
         let (s1, s2, s3) = (sh.clone(), sh.clone(), sh.clone());
         let m = media.clone();
@@ -310,17 +308,18 @@ fn seg_at(segs: &[fmp4::Seg], t: u64) -> usize {
 
 /// Baixa segmentos à frente do relógio (vídeo e áudio) e demuxa.
 async fn fetcher(sh: Arc<Shared>, m: Resolved) -> Result<()> {
-    let (v_init_b, v_idx_b, a_init_b, a_idx_b) = tokio::try_join!(
-        fetch(&m.video.url, m.video.init.clone()),
-        fetch(&m.video.url, m.video.index.clone()),
-        fetch(&m.audio.url, m.audio.init.clone()),
-        fetch(&m.audio.url, m.audio.index.clone()),
-    )?;
-    let vinit = fmp4::parse_init(&v_init_b)?;
-    let vsegs = fmp4::parse_sidx(&v_idx_b, m.video.index.end() + 1)?;
+    let (a_init_b, a_idx_b) = tokio::try_join!(fetch(&m.audio.url, m.audio.init.clone()), fetch(&m.audio.url, m.audio.index.clone()))?;
     let ainit = webm::parse_init(&a_init_b)?;
     let asegs = webm::parse_cues(&a_idx_b, &ainit, m.audio.size.max(m.audio.index.end() + 1))?;
-    anyhow::ensure!(!vsegs.is_empty() && !asegs.is_empty(), "índice do vídeo vazio");
+    // vídeo (se houver)
+    let (vurl, vinit, vsegs) = match &m.video {
+        Some(v) => {
+            let (i, x) = tokio::try_join!(fetch(&v.url, v.init.clone()), fetch(&v.url, v.index.clone()))?;
+            (v.url.clone(), Some(fmp4::parse_init(&i)?), fmp4::parse_sidx(&x, v.index.end() + 1)?)
+        }
+        None => (String::new(), None, Vec::new()),
+    };
+    anyhow::ensure!((m.video.is_none() || !vsegs.is_empty()) && !asegs.is_empty(), "índice do vídeo vazio");
     let mut generation = 0;
     let (mut vi, mut ai) = (0usize, 0usize);
     let mut adec = opus1::OpusDecoder::new(opus1::SampleRate::Hz48000, opus1::Channels::Mono)?;
@@ -359,8 +358,8 @@ async fn fetcher(sh: Arc<Shared>, m: Resolved) -> Result<()> {
         }
         if pick_video {
             let s = vsegs[vi];
-            let b = fetch(&m.video.url, s.offset..=s.offset + s.size as u64 - 1).await?;
-            let samples = fmp4::parse_segment(&b, &vinit)?;
+            let b = fetch(&vurl, s.offset..=s.offset + s.size as u64 - 1).await?;
+            let samples = fmp4::parse_segment(&b, vinit.as_ref().context("sem vídeo")?)?;
             if sh.generation.load(Ordering::SeqCst) == generation {
                 sh.video.lock().extend(samples.into_iter().map(|x| (generation, x)));
                 vi += 1;
@@ -505,7 +504,11 @@ fn playback(sh: Arc<Shared>, mut audio: AudioOut) {
             last_frame = Instant::now();
             *sh.latest.lock() = Some(fr);
         }
-        let starving = c.playing && last_frame.elapsed() > Duration::from_millis(700) && !sh.video_done.load(Ordering::Relaxed);
+        let starving = if sh.audio_only {
+            c.playing && written < now - 300
+        } else {
+            c.playing && last_frame.elapsed() > Duration::from_millis(700) && !sh.video_done.load(Ordering::Relaxed)
+        };
         *sh.status.lock() = match (c.playing, starving) {
             (false, _) => Status::Paused,
             (true, true) => {
