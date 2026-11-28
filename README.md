@@ -17,12 +17,15 @@ crates/
   carillon/         app (interface Iced)
   carillon-core/    rede P2P (iroh), protocolo, SQLite, arquivos
   carillon-voice/   voz: microfone/saída (cpal), Opus 100% Rust, RNNoise, mixagem
+  carillon-screen/  tela: captura (portal+PipeWire / Windows.Graphics.Capture), H.264 (OpenH264)
   carillon-probe/   fase 0: teste de conexão em linha de comando
 scripts/
   seed-demo.sh      cria amigos-robô e dados de exemplo
   shots.sh          capturas automáticas da interface
   voice-e2e.sh      dois robôs numa chamada de verdade; confere o áudio que chegou
   voice-shots.sh    capturas da voz (canal, chamada, chamada chegando)
+  screen-e2e.sh     robô transmite 1080p para outro pela rede; conta os quadros decodificados
+  screen-shots.sh   capturas do compartilhamento de tela
 ```
 
 ## Contas: frase de recuperação + aparelhos
@@ -95,6 +98,29 @@ Os "servidores" do Discord, sem servidor nenhum:
   sala, e só quem está na sala recebe.
 - Mesh: cada um manda para cada um. Bom até ~10 pessoas por sala; acima disso, o plano é
   eleger um membro como repetidor.
+
+## Compartilhamento de tela (fase 4)
+
+| Assistindo | Escolher qualidade | Transmitindo |
+|---|---|---|
+| ![](docs/tela.png) | ![](docs/tela-qualidade.png) | ![](docs/tela-transmitindo.png) |
+
+- Em qualquer chamada direta ou canal de voz: botão de tela → qualidade (720p30, 1080p30,
+  1080p60, 1440p30) → o **seletor do próprio sistema** (portal xdg + PipeWire no Linux,
+  Windows.Graphics.Capture no Windows) escolhe tela ou janela.
+- Quem está transmitindo ganha o selo **AO VIVO** na sala; só recebe a imagem quem clica em
+  **Assistir** (palco no lugar da conversa, com tela cheia). Ninguém gasta banda à toa.
+- Vídeo **H.264** com o [OpenH264](https://github.com/cisco/openh264) da Cisco (C++, compilado
+  junto, nada para instalar) em modo de conteúdo de tela. A captura é reduzida com média de
+  caixa (texto continua legível) antes de codificar.
+- Transporte: cada quadro num **stream QUIC unidirecional** próprio, só para quem assiste.
+  Cada quadro diz de qual depende; quem recebe entrega na ordem e, se faltar algum, pede um
+  quadro-chave. Quem entra agora recebe um quadro-chave na hora.
+- Controle de congestão por espectador: com mais de 4 quadros na rua para alguém, pula para
+  ele até o próximo quadro-chave e o transmissor baixa primeiro os fps, depois a taxa de bits;
+  quando melhora, sobe de novo.
+- Permissão: transmitir num canal de guilda exige "Falar e transmitir".
+- No Linux o app usa a `libpipewire` do sistema (presente em qualquer desktop atual).
 
 ## Atualização automática
 

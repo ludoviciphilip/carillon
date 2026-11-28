@@ -39,6 +39,9 @@ mod node_guild;
 #[path = "node_voice.rs"]
 mod node_voice;
 pub use node_voice::{Participant, Room, VoiceSink, VoiceState};
+#[path = "node_screen.rs"]
+mod node_screen;
+pub use node_screen::{Live, ScreenInfo, ScreenSink, SendReport};
 
 /// Imagens até este tamanho são baixadas sozinhas para aparecer no chat.
 pub const AUTO_DOWNLOAD_IMAGE: u64 = 12 * 1024 * 1024;
@@ -100,6 +103,8 @@ pub enum Event {
     Voice,
     /// Recusaram a chamada direta que eu fiz.
     CallDeclined { user: UserId },
+    /// Alguém começou/parou de transmitir a tela, entrou/saiu da plateia...
+    Screen,
 }
 
 #[derive(Clone)]
@@ -131,6 +136,13 @@ struct Inner {
     voice_me: Mutex<VoiceState>,
     voice_peers: Mutex<HashMap<DeviceId, (UserId, VoiceState)>>,
     voice_sink: Mutex<Option<VoiceSink>>,
+    screen_me: Mutex<Option<(Room, ScreenInfo)>>,
+    screen_peers: Mutex<HashMap<DeviceId, (UserId, Room, ScreenInfo)>>,
+    screen_watchers: Mutex<HashMap<DeviceId, node_screen::Watcher>>,
+    screen_watching: Mutex<node_screen::Watching>,
+    screen_sink: Mutex<Option<ScreenSink>>,
+    /// Para tarefas disparadas de threads fora do tokio (codificador de tela).
+    rt: tokio::runtime::Handle,
     store: Store,
     cfg: Config,
     no_relay: bool,
@@ -249,6 +261,12 @@ impl Node {
                 voice_me: Default::default(),
                 voice_peers: Default::default(),
                 voice_sink: Default::default(),
+                screen_me: Default::default(),
+                screen_peers: Default::default(),
+                screen_watchers: Default::default(),
+                screen_watching: Default::default(),
+                screen_sink: Default::default(),
+                rt: tokio::runtime::Handle::current(),
                 store,
                 cfg,
                 no_relay,
@@ -1038,6 +1056,7 @@ impl Node {
         }
         self.guild_session_start(&sess);
         self.voice_session_start(&sess);
+        self.screen_session_start(&sess);
 
         // streams de arquivo
         {
@@ -1098,6 +1117,7 @@ impl Node {
         self.inner.guests.lock().unwrap().remove(&device);
         if removed {
             self.voice_session_end(&device);
+            self.screen_session_end(&device);
             let _ = st.touch_seen(&user);
             let _ = st.touch_device(&device);
             if self.sessions_of(&user).is_empty() {
@@ -1332,6 +1352,7 @@ impl Node {
             | Wire::JoinReply { .. }
             | Wire::GuildTyping { .. }) => self.handle_guild(w, s),
             w @ (Wire::Voice(_) | Wire::CallDecline { .. }) => self.handle_voice(w, s),
+            w @ (Wire::ScreenLive { .. } | Wire::ScreenWatch { .. } | Wire::ScreenKey) => self.handle_screen(w, s),
             Wire::CloneWarning => {
                 self.emit(Event::Security(
                     "Um amigo viu duas cópias deste aparelho online ao mesmo tempo. Se você não abriu o Carillon em outro PC com um backup, alguém pode ter copiado sua conta: use \"Revogar outros aparelhos\" nas Configurações.".into(),

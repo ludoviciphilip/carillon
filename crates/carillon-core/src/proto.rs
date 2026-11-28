@@ -84,6 +84,13 @@ pub enum Wire {
     /// Meu estado de voz (sala, mudo, surdo, tocando).
     Voice(crate::node::VoiceState),
     CallDecline { room: crate::node::Room },
+    // ----- tela -----
+    /// Comecei (Some) ou parei (None) de transmitir a tela nesta sala.
+    ScreenLive { room: crate::node::Room, info: Option<crate::node::ScreenInfo> },
+    /// Quero (ou não quero mais) assistir a sua tela.
+    ScreenWatch { room: crate::node::Room, on: bool },
+    /// Perdi quadros: mande um quadro-chave.
+    ScreenKey,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

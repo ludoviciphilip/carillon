@@ -11,6 +11,6 @@ pub mod store;
 
 pub use iroh::EndpointId;
 pub use identity::{UserId, check_positions, new_phrase, normalize_phrase};
-pub use node::{Config, Event, Node, Participant, Room, VoiceSink, VoiceState, is_image, make_avatar};
+pub use node::{Config, Event, Live, Node, Participant, Room, ScreenInfo, ScreenSink, SendReport, VoiceSink, VoiceState, is_image, make_avatar};
 pub use proto::{FileMeta, MsgId};
 pub use store::{Friend, FriendState, Message, MsgStatus};

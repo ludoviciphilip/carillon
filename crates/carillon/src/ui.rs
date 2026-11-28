@@ -38,7 +38,8 @@ icons! {
     arrow_down => "arrow-down", scroll => "scroll-text", palette => "palette",
     mic => "mic", mic_off => "mic-off", headphones => "headphones", headphone_off => "headphone-off",
     phone => "phone", phone_off => "phone-off", phone_in => "phone-incoming", signal => "signal",
-    volume_x => "volume-x",
+    volume_x => "volume-x", screen_share => "screen-share", screen_off => "screen-share-off",
+    maximize => "maximize-2", minimize => "minimize-2", monitor => "monitor", eye => "eye",
 }
 
 pub fn icon<'a>(h: &svg::Handle, size: f32, color: Color) -> Svg<'a> {

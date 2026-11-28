@@ -6,6 +6,7 @@ mod guild_ui;
 mod style;
 mod ui;
 mod update;
+mod screen_ui;
 mod voice_ui;
 
 use std::{
@@ -170,6 +171,7 @@ enum Msg {
     SetAutoUpdate(bool),
     G(guild_ui::GMsg),
     V(voice_ui::VMsg),
+    S(screen_ui::SMsg),
     DraftVoiceIn(String),
     DraftVoiceOut(String),
     DraftNoise(bool),
@@ -280,6 +282,7 @@ struct App {
     /// Mensagem de guilda sendo editada no compositor.
     editing: Option<MsgId>,
     vc: voice_ui::VoiceUi,
+    sc: screen_ui::ScreenUi,
     upd: Option<update::State>,
     upd_manual: bool,
     toasts: Vec<Toast>,
@@ -341,6 +344,13 @@ impl App {
             iced::time::every(update::EVERY).map(|_| Msg::UpdCheck(false)),
             if self.vc.active() {
                 iced::time::every(Duration::from_millis(100)).map(|_| Msg::V(voice_ui::VMsg::Tick))
+            } else {
+                Subscription::none()
+            },
+            if self.sc.watching() {
+                iced::time::every(Duration::from_millis(16)).map(|_| Msg::S(screen_ui::SMsg::Tick))
+            } else if self.sc.active() {
+                iced::time::every(Duration::from_millis(500)).map(|_| Msg::S(screen_ui::SMsg::Tick))
             } else {
                 Subscription::none()
             },
@@ -498,6 +508,9 @@ impl App {
 
     /// Avisa os amigos (fecha as conexões) antes de sair.
     fn quit(&self) -> Task<Msg> {
+        if let Some(s) = &self.sc.sharer {
+            s.stop();
+        }
         if let Some(n) = &self.node {
             n.voice_leave();
         }
@@ -586,7 +599,7 @@ impl App {
                     ]);
                 }
                 if let Ok(v) = std::env::var("CARILLON_START_VIEW")
-                    && (v == "voice" || v == "voice-vol")
+                    && (v == "voice" || v == "voice-vol" || v.starts_with("screen"))
                     && let Some(s) = self.guilds.first().cloned()
                     && let Some(c) = s.channels.iter().find(|c| c.voice)
                 {
@@ -683,6 +696,7 @@ impl App {
             Msg::UpdRestart => self.relaunch(),
             Msg::G(m) => self.update_guild(m),
             Msg::V(m) => self.update_voice(m),
+            Msg::S(m) => self.update_screen(m),
             Msg::DraftVoiceIn(v) => {
                 if let Some(Modal::Settings(d)) = &mut self.modal {
                     d.voice_in = v;
@@ -936,6 +950,13 @@ impl App {
                 Task::none()
             }
             Msg::Escape => {
+                if let Some(t) = self.screen_escape() {
+                    return t;
+                }
+                if self.sc.choosing {
+                    self.sc.choosing = false;
+                    return Task::none();
+                }
                 if self.modal.is_some() {
                     return self.update(Msg::CloseModal);
                 }
@@ -1286,6 +1307,7 @@ impl App {
             Event::Security(s) => self.alert(s),
             Event::Account => self.reload_friends(),
             e @ (Event::Voice | Event::CallDeclined { .. }) => return self.on_voice_event(e),
+            e @ Event::Screen => return self.on_screen_event(e),
             e @ (Event::Guild { .. }
             | Event::GuildMessage { .. }
             | Event::GuildTyping { .. }
@@ -1310,6 +1332,11 @@ impl App {
     fn view(&self) -> Element<'_, Msg> {
         if self.node.is_none() {
             return self.splash();
+        }
+        if self.sc.fullscreen
+            && let Some(st) = self.stage()
+        {
+            return st;
         }
         let body = row![self.rail(), self.sidebar(), self.main()].height(Length::Fill);
         let mut layers = stack![body].width(Length::Fill).height(Length::Fill);
@@ -1351,6 +1378,9 @@ impl App {
             layers = layers.push(c);
         }
         if let Some(c) = self.volume_card() {
+            layers = layers.push(c);
+        }
+        if let Some(c) = self.share_card() {
             layers = layers.push(c);
         }
         if !self.toasts.is_empty() {
@@ -1527,7 +1557,13 @@ impl App {
         .padding([10, 10])
         .style(bg(USER_PANEL));
         let user: Element<_> = match self.voice_panel() {
-            Some(p) => column![p, container(space().height(1)).width(Length::Fill).style(bg(LINE)), user].into(),
+            Some(p) => {
+                let mut c = column![];
+                if let Some(pv) = self.share_preview() {
+                    c = c.push(pv);
+                }
+                c.push(p).push(container(space().height(1)).width(Length::Fill).style(bg(LINE))).push(user).into()
+            }
             None => user.into(),
         };
 
@@ -1584,6 +1620,9 @@ impl App {
     }
 
     fn main(&self) -> Element<'_, Msg> {
+        if let Some(st) = self.stage() {
+            return container(st).width(Length::Fill).height(Length::Fill).style(bg(MAIN)).into();
+        }
         let content = match self.view {
             Some(View::Dm(p)) => match self.friend(&p) {
                 Some(f) => self.dm_view(f),

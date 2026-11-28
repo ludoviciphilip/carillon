@@ -69,8 +69,8 @@ pub mod perm {
         (CREATE_INVITE, "Criar convites", "Gerar códigos para outras pessoas entrarem."),
         (SEND, "Enviar mensagens", "Escrever nos canais de texto."),
         (ATTACH, "Enviar arquivos", "Anexar imagens e arquivos."),
-        (CONNECT, "Entrar em canais de voz", "Fase 3."),
-        (SPEAK, "Falar", "Fase 3."),
+        (CONNECT, "Entrar em canais de voz", "Entrar nas salas e ouvir."),
+        (SPEAK, "Falar e transmitir", "Falar nas salas de voz e compartilhar a tela."),
     ];
 }
 

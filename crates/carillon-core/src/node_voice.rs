@@ -179,6 +179,7 @@ impl Node {
             old
         };
         self.voice_announce(old);
+        self.screen_prune();
         self.emit(Event::Voice);
         Ok(())
     }
@@ -192,6 +193,7 @@ impl Node {
         };
         if old.is_some() {
             self.voice_announce(old);
+            self.screen_prune();
             self.emit(Event::Voice);
         }
     }
@@ -290,7 +292,7 @@ impl Node {
     // ------------------------------------------------------------ rede
 
     /// Quem precisa saber do meu estado de voz nesta sala.
-    fn voice_audience(&self, room: &Room, s: &Session) -> bool {
+    pub(super) fn voice_audience(&self, room: &Room, s: &Session) -> bool {
         match room {
             Room::Dm(..) => self.user_id().is_some_and(|me| room.other(&me) == Some(s.user)),
             Room::Channel(g, _) => self.guild(g).is_some_and(|x| x.is_member(&s.user)),
@@ -348,6 +350,12 @@ impl Node {
         if !ok {
             return;
         }
+        // sem permissão de falar no canal: ninguém honesto toca
+        if let Room::Channel(g, _) = room
+            && !self.guild(&g).is_some_and(|x| x.can(&s.user, perm::SPEAK))
+        {
+            return;
+        }
         let sink = self.inner.voice_sink.lock().unwrap().clone();
         if let Some(f) = sink {
             f(s.user, &d[9..]);
@@ -388,6 +396,7 @@ impl Node {
                     self.voice_stop_ringing();
                 }
                 if changed {
+                    self.screen_prune();
                     self.emit(Event::Voice);
                 }
             }

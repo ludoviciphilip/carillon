@@ -13,6 +13,8 @@
 //! (`BOT_VOICE_MUTED=1` entra mudo), `BOT_CALL=1` liga para o primeiro amigo,
 //! `BOT_ANSWER=1` atende chamadas, `BOT_RECORD=<arquivo.raw>` grava o que ouviu
 //! (f32 48 kHz mono) ao sair com Ctrl+C/kill.
+//! Tela: `BOT_SCREEN=1` transmite um padrão de teste 1080p depois de entrar na sala;
+//! `BOT_WATCH=1` assiste a primeira transmissão que aparecer e conta os quadros.
 
 use std::time::Duration;
 
@@ -55,6 +57,21 @@ fn voice_engine(n: &Node) -> carillon_voice::Engine {
         n.voice_set_flags(true, false);
     }
     e
+}
+
+/// Transmite o padrão de teste.
+fn screen_share(n: &Node) -> carillon_screen::Sharer {
+    use carillon_screen::*;
+    let n2 = n.clone();
+    Sharer::start(Source::TestPattern { width: 1920, height: 1080 }, Quality::default(), move |e| {
+        if n2.screen_sharing().is_none() {
+            let r = n2.screen_start(carillon_core::ScreenInfo { width: e.width, height: e.height, fps: 30 });
+            eprintln!("tela ao vivo: {r:?}");
+        }
+        let r = n2.screen_send(e.seq, e.key, e.data);
+        Feedback { want_key: r.want_key, congested: r.congested }
+    })
+    .expect("transmitir")
 }
 
 fn guild_say(n: &Node, g: GuildId, lines: String, image: Option<String>) {
@@ -111,6 +128,10 @@ async fn main() -> anyhow::Result<()> {
     let want_voice = std::env::var("BOT_VOICE").is_ok();
     let want_call = std::env::var("BOT_CALL").is_ok();
     let answer = std::env::var("BOT_ANSWER").is_ok();
+    let want_screen = std::env::var("BOT_SCREEN").is_ok();
+    let want_watch = std::env::var("BOT_WATCH").is_ok();
+    let mut sharer: Option<carillon_screen::Sharer> = None;
+    let mut viewer: Option<std::sync::Arc<carillon_screen::Viewer>> = None;
     if let Ok(path) = std::env::var("BOT_RECORD") {
         // grava o que ouviu de tempos em tempos
         let slot: std::sync::Arc<std::sync::Mutex<Option<carillon_voice::Engine>>> = Default::default();
@@ -225,6 +246,9 @@ async fn main() -> anyhow::Result<()> {
                     engine.get_or_insert_with(|| voice_engine(&node));
                     set_recorder(&engine);
                     let _ = node.voice_join(room);
+                    if want_screen && sharer.is_none() {
+                        sharer = Some(screen_share(&node));
+                    }
                 }
             }
             Event::Guild { id } => {
@@ -266,6 +290,30 @@ async fn main() -> anyhow::Result<()> {
                         Ok(()) => eprintln!("na sala de voz"),
                         Err(e) => eprintln!("voz: {e:#}"),
                     }
+                    if want_screen && sharer.is_none() {
+                        sharer = Some(screen_share(&node));
+                    }
+                }
+            }
+            Event::Screen if want_watch && viewer.is_none() => {
+                if let Some(room) = node.voice_state().room
+                    && let Some(l) = node.screen_live(&room).into_iter().find(|l| !l.me)
+                {
+                    let v = std::sync::Arc::new(carillon_screen::Viewer::new());
+                    let v2 = v.clone();
+                    node.set_screen_sink(Some(std::sync::Arc::new(move |_, d: Vec<u8>| v2.push(d))));
+                    eprintln!("assistindo {}: {:?}", l.user.fmt_short(), node.screen_watch(Some(l.user)));
+                    let v3 = v.clone();
+                    let n3 = node.clone();
+                    std::thread::spawn(move || loop {
+                        std::thread::sleep(Duration::from_secs(2));
+                        if v3.take_need_key() {
+                            n3.screen_request_key();
+                        }
+                        let p = v3.take();
+                        eprintln!("tela: {} quadros decodificados, {:.0} fps, {:?}", v3.decoded(), v3.fps(), p.map(|p| (p.width, p.height)));
+                    });
+                    viewer = Some(v);
                 }
             }
             Event::Presence { peer, online: true } if want_call && node.voice_state().room.is_none() => {
@@ -276,6 +324,9 @@ async fn main() -> anyhow::Result<()> {
                     engine.get_or_insert_with(|| voice_engine(&node));
                     set_recorder(&engine);
                     let _ = node.voice_join(carillon_core::Room::dm(&me, &peer));
+                    if want_screen && sharer.is_none() {
+                        sharer = Some(screen_share(&node));
+                    }
                 }
             }
             Event::Presence { peer, online } => {

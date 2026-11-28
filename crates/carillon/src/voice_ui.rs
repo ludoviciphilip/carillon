@@ -83,6 +83,7 @@ pub struct VoiceUi {
     pub mute: MuteState,
     pub vol_open: Option<EndpointId>,
     shot_vol: bool,
+    shot_screen: bool,
 }
 
 impl VoiceUi {
@@ -170,7 +171,9 @@ impl App {
 
     /// Sai da sala (se estiver) sem tocar som.
     pub(crate) fn voice_hangup(&mut self) {
+        self.stop_sharing();
         if let Some(n) = &self.node {
+            let _ = n.screen_watch(None);
             n.voice_leave();
         }
         self.stop_engine();
@@ -247,6 +250,34 @@ impl App {
                 }
             }
             VMsg::Tick => {
+                // capturas de tela da transmissão
+                if !self.vc.shot_screen
+                    && let Ok(view) = std::env::var("CARILLON_START_VIEW")
+                    && view.starts_with("screen")
+                    && n.voice_state().room.is_some()
+                {
+                    match view.as_str() {
+                        "screen-watch" | "screen-full" => {
+                            if let Some(l) = self.live_in_room().into_iter().find(|l| !l.me) {
+                                self.vc.shot_screen = true;
+                                let t = self.update_screen(crate::screen_ui::SMsg::Watch(l.user));
+                                if view == "screen-full" {
+                                    return Task::batch([t, self.update_screen(crate::screen_ui::SMsg::Fullscreen)]);
+                                }
+                                return t;
+                            }
+                        }
+                        "screen-share" => {
+                            self.vc.shot_screen = true;
+                            self.sc.quality = 1;
+                            return self.update_screen(crate::screen_ui::SMsg::Start);
+                        }
+                        _ => {
+                            self.vc.shot_screen = true;
+                            return self.update_screen(crate::screen_ui::SMsg::Open);
+                        }
+                    }
+                }
                 // captura de tela do cartão de volume
                 if !self.vc.shot_vol
                     && std::env::var("CARILLON_START_VIEW").as_deref() == Ok("voice-vol")
@@ -434,6 +465,9 @@ impl App {
             ]
             .spacing(8)
             .align_y(Alignment::Center);
+            if self.is_live(&p.user) {
+                r = r.push(if p.me { crate::screen_ui::live_badge() } else { self.watch_badge(p.user) });
+            }
             if !p.me && self.peer_volume(&p.user) != 1.0 {
                 let v = self.peer_volume(&p.user);
                 let e: Element<_> = if v == 0.0 { icon(&ICONS.volume_x, 13.0, BAD).into() } else { text(format!("{:.0}%", v * 100.0)).size(11).color(FAINT).into() };
@@ -490,6 +524,7 @@ impl App {
                     ]
                     .spacing(2)
                     .width(Length::Fill),
+                    self.share_button(),
                     tooltip(
                         button(icon(&ICONS.phone_off, 17.0, BAD)).padding(7).style(btn_ghost).on_press(Msg::V(VMsg::Leave)),
                         container(text("Desconectar").size(12)).padding([5, 9]).style(toast),
@@ -610,6 +645,18 @@ impl App {
                 container(cell).padding(4).into()
             });
         }
+        let live = self.dm_live(&room);
+        let mut live_row = row![].spacing(10).align_y(Alignment::Center);
+        if let Some(l) = live.iter().find(|l| !l.me) {
+            live_row = live_row.push(crate::screen_ui::live_badge()).push(text(format!("{} está compartilhando a tela", self.nick_of(&l.user))).size(13).color(MUTED)).push(self.watch_button(l.user));
+        } else if live.iter().any(|l| l.me) {
+            live_row = live_row.push(crate::screen_ui::live_badge()).push(text("Você está compartilhando a tela").size(13).color(MUTED));
+        }
+        let sharing = self.sc.sharer.is_some();
+        let share_btn = button(container(icon(if sharing { &ICONS.screen_off } else { &ICONS.screen_share }, 20.0, if sharing { BAD } else { TEXT })).center(44))
+            .padding(0)
+            .style(btn_secondary)
+            .on_press(Msg::S(if sharing { crate::screen_ui::SMsg::Stop } else { crate::screen_ui::SMsg::Open }));
         let status = if self.vc.ring_out.is_some() { "Chamando…".to_string() } else { format!("Em chamada · {}", self.elapsed()) };
         let st = self.vc.mute;
         let round = |ic: &iced::widget::svg::Handle, color: iced::Color, m: VMsg, danger: bool| {
@@ -623,9 +670,11 @@ impl App {
                 column![
                     avs,
                     text(status).size(13).color(if self.vc.ring_out.is_some() { ACCENT } else { GOOD }),
+                    live_row,
                     row![
                         round(if st.muted || st.deaf { &ICONS.mic_off } else { &ICONS.mic }, if st.muted || st.deaf { BAD } else { TEXT }, VMsg::Mute, false),
                         round(if st.deaf { &ICONS.headphone_off } else { &ICONS.headphones }, if st.deaf { BAD } else { TEXT }, VMsg::Deaf, false),
+                        share_btn,
                         round(&ICONS.phone_off, TEXT, VMsg::Leave, true),
                     ]
                     .spacing(12)

@@ -1,9 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/carillon-probe", "crates/carillon-core", "crates/carillon-voice", "crates/carillon"]
+members = ["crates/carillon-probe", "crates/carillon-core", "crates/carillon-voice",
+    "crates/carillon-screen", "crates/carillon"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 
@@ -14,3 +15,10 @@ strip = true
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# laços de pixel/áudio ficam lentos demais sem otimização, mesmo em debug
+[profile.dev.package.carillon-screen]
+opt-level = 3
+
+[profile.dev.package.carillon-voice]
+opt-level = 3
