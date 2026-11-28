@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1d1420">
+<title>Carillon · Celular</title>
+<style>
+  :root { --bg:#1d1420; --card:#2a1e2e; --line:#3d2c42; --text:#f3e9e4; --muted:#b9a7ad; --accent:#c8925a; --ink:#22160f; --good:#5fd39a; --bad:#e5636f; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--text);
+         min-height:100vh; padding: max(18px, env(safe-area-inset-top)) 18px 28px; }
+  h1 { font-size:20px; margin:4px 0 2px; display:flex; align-items:center; gap:10px; }
+  h1 .bell { width:30px; height:30px; border-radius:9px; background:var(--accent); display:grid; place-items:center; color:var(--ink); font-size:18px; }
+  .sub { color:var(--muted); font-size:14px; margin:0 0 18px; }
+  .status { padding:12px 14px; border-radius:12px; background:var(--card); border:1px solid var(--line); font-size:14px; margin-bottom:16px; display:flex; gap:10px; align-items:center; }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--bad); flex:none; }
+  .dot.on { background:var(--good); }
+  .opt { display:flex; align-items:center; gap:14px; padding:16px; border-radius:14px; background:var(--card); border:1px solid var(--line); margin-bottom:12px; }
+  .opt .ic { font-size:24px; width:36px; text-align:center; }
+  .opt .txt { flex:1; }
+  .opt b { display:block; font-size:16px; }
+  .opt small { color:var(--muted); font-size:13px; }
+  .opt small.use { color:var(--good); }
+  .sw { width:52px; height:30px; border-radius:15px; background:var(--line); position:relative; flex:none; border:none; padding:0; }
+  .sw::after { content:""; position:absolute; top:3px; left:3px; width:24px; height:24px; border-radius:50%; background:#fff; transition:left .15s; }
+  .sw.on { background:var(--accent); }
+  .sw.on::after { left:25px; }
+  video { width:100%; border-radius:12px; background:#000; margin-top:10px; display:none; max-height:40vh; object-fit:contain; }
+  .row { display:flex; gap:10px; margin-top:10px; }
+  button.flip { flex:1; padding:11px; border-radius:10px; border:1px solid var(--line); background:transparent; color:var(--text); font-size:14px; display:none; }
+  .meter { height:5px; border-radius:3px; background:var(--line); overflow:hidden; margin-top:8px; }
+  .meter i { display:block; height:100%; width:0; background:var(--good); transition:width .08s; }
+  .tip { color:var(--muted); font-size:12.5px; line-height:1.5; margin-top:18px; }
+  .err { color:var(--bad); }
+</style>
+</head>
+<body>
+  <h1><span class="bell">🔔</span>Carillon</h1>
+  <p class="sub">Use este celular como microfone, alto-falante ou câmera do Carillon.</p>
+
+  <div class="status"><span class="dot" id="dot"></span><span id="st">Conectando…</span></div>
+
+  <div class="opt">
+    <div class="ic">🎙️</div>
+    <div class="txt"><b>Microfone</b><small id="mic-s">Desligado</small><div class="meter"><i id="lvl"></i></div></div>
+    <button class="sw" id="mic" aria-label="Microfone"></button>
+  </div>
+  <div class="opt">
+    <div class="ic">🔊</div>
+    <div class="txt"><b>Alto-falante</b><small id="spk-s">Desligado</small></div>
+    <button class="sw" id="spk" aria-label="Alto-falante"></button>
+  </div>
+  <div class="opt" style="flex-wrap:wrap">
+    <div class="ic">📷</div>
+    <div class="txt"><b>Câmera</b><small id="cam-s">Desligada</small></div>
+    <button class="sw" id="cam" aria-label="Câmera"></button>
+    <div style="flex-basis:100%">
+      <video id="pv" playsinline muted autoplay></video>
+      <div class="row"><button class="flip" id="flip">↺ Trocar câmera (frontal/traseira)</button></div>
+    </div>
+  </div>
+
+  <p class="tip">No computador, escolha <b>Celular (microfone)</b>, <b>Celular (alto-falante)</b> ou <b>Celular (câmera)</b> em Configurações › Voz e áudio.
+  Deixe esta página aberta e a tela ligada enquanto usa.</p>
+
+<script>
+const token = location.hash.slice(1);
+const $ = (id) => document.getElementById(id);
+const want = { mic: false, speaker: false, camera: false };
+let used = { mic: false, speaker: false, camera: false };
+let ws = null, ctx = null, capNode = null, playNode = null, micStream = null, camStream = null;
+let facing = 'user', camTimer = null, wakeLock = null;
+// contadores (para diagnóstico)
+window.__stats = { micSent: 0, spkBytes: 0, camSent: 0 };
+
+function name() {
+  const ua = navigator.userAgent;
+  let dev = /iPhone/.test(ua) ? 'iPhone' : /iPad/.test(ua) ? 'iPad' : (ua.match(/Android [\d.]+; ([^;)]+)/) || [])[1] || 'Celular';
+  dev = dev.replace(/ Build.*/, '').trim();
+  const br = /CriOS|Chrome/.test(ua) ? 'Chrome' : /Firefox|FxiOS/.test(ua) ? 'Firefox' : /Safari/.test(ua) ? 'Safari' : '';
+  return br ? `${dev} (${br})` : dev;
+}
+
+function hello() {
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ name: name(), mic: want.mic, speaker: want.speaker, camera: want.camera }));
+}
+
+function ui() {
+  $('mic').classList.toggle('on', want.mic);
+  $('spk').classList.toggle('on', want.speaker);
+  $('cam').classList.toggle('on', want.camera);
+  $('mic-s').textContent = !want.mic ? 'Desligado' : used.mic ? 'Em uso pelo Carillon' : 'Pronto (escolha no computador)';
+  $('mic-s').className = want.mic && used.mic ? 'use' : '';
+  $('spk-s').textContent = !want.speaker ? 'Desligado' : used.speaker ? 'Tocando o som do Carillon' : 'Pronto (escolha no computador)';
+  $('spk-s').className = want.speaker && used.speaker ? 'use' : '';
+  $('cam-s').textContent = !want.camera ? 'Desligada' : used.camera ? 'Transmitindo para o Carillon' : 'Pronta (ligue a câmera no Carillon)';
+  $('cam-s').className = want.camera && used.camera ? 'use' : '';
+  $('pv').style.display = want.camera ? 'block' : 'none';
+  $('flip').style.display = want.camera ? 'block' : 'none';
+}
+
+async function audio() {
+  if (!ctx) {
+    ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000, latencyHint: 'interactive' });
+    await ctx.audioWorklet.addModule('/worklet.js');
+  }
+  if (ctx.state !== 'running') await ctx.resume();
+  return ctx;
+}
+
+async function setMic(on) {
+  if (on) {
+    try {
+      const c = await audio();
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+      const src = c.createMediaStreamSource(micStream);
+      capNode = new AudioWorkletNode(c, 'carillon-cap');
+      capNode.port.onmessage = (e) => {
+        const f = e.data;
+        let peak = 0;
+        const b = new ArrayBuffer(1 + f.length * 2), v = new DataView(b);
+        v.setUint8(0, 1);
+        for (let i = 0; i < f.length; i++) {
+          const s = Math.max(-1, Math.min(1, f[i]));
+          peak = Math.max(peak, Math.abs(s));
+          v.setInt16(1 + i * 2, s * 32767, true);
+        }
+        $('lvl').style.width = Math.min(100, peak * 140) + '%';
+        if (ws && ws.readyState === 1 && ws.bufferedAmount < 200000) { ws.send(b); window.__stats.micSent++; }
+      };
+      src.connect(capNode);
+      // o nó precisa estar ligado à saída para rodar (sem som: ganho zero)
+      const mute = c.createGain(); mute.gain.value = 0; capNode.connect(mute).connect(c.destination);
+      want.mic = true;
+    } catch (e) { alert('Não deu para abrir o microfone: ' + e.message); want.mic = false; }
+  } else {
+    if (micStream) micStream.getTracks().forEach((t) => t.stop());
+    if (capNode) capNode.disconnect();
+    micStream = capNode = null; want.mic = false; $('lvl').style.width = '0';
+  }
+  ui(); hello(); keepAwake();
+}
+
+async function setSpeaker(on) {
+  if (on) {
+    const c = await audio();
+    if (!playNode) { playNode = new AudioWorkletNode(c, 'carillon-play', { outputChannelCount: [2] }); playNode.connect(c.destination); }
+    want.speaker = true;
+  } else {
+    if (playNode) { playNode.port.postMessage('flush'); }
+    want.speaker = false;
+  }
+  ui(); hello(); keepAwake();
+}
+
+async function startCam() {
+  if (camStream) camStream.getTracks().forEach((t) => t.stop());
+  camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }, audio: false });
+  $('pv').srcObject = camStream;
+}
+
+async function setCam(on) {
+  if (on) {
+    try { await startCam(); want.camera = true; sendFrames(); }
+    catch (e) { alert('Não deu para abrir a câmera: ' + e.message); want.camera = false; }
+  } else {
+    if (camStream) camStream.getTracks().forEach((t) => t.stop());
+    camStream = null; want.camera = false; clearTimeout(camTimer);
+  }
+  ui(); hello(); keepAwake();
+}
+
+const canvas = document.createElement('canvas');
+const g = canvas.getContext('2d');
+function sendFrames() {
+  clearTimeout(camTimer);
+  if (!want.camera) return;
+  const t0 = performance.now();
+  const v = $('pv');
+  const go = () => { camTimer = setTimeout(sendFrames, Math.max(0, 33 - (performance.now() - t0))); };
+  if (!used.camera || !ws || ws.readyState !== 1 || ws.bufferedAmount > 600000 || !v.videoWidth) return go();
+  // no máximo 1280 de largura
+  const s = Math.min(1, 1280 / v.videoWidth);
+  canvas.width = Math.round(v.videoWidth * s / 2) * 2;
+  canvas.height = Math.round(v.videoHeight * s / 2) * 2;
+  g.drawImage(v, 0, 0, canvas.width, canvas.height);
+  canvas.toBlob(async (b) => {
+    if (b && ws && ws.readyState === 1) {
+      const d = new Uint8Array(await b.arrayBuffer());
+      const m = new Uint8Array(d.length + 1); m[0] = 2; m.set(d, 1);
+      ws.send(m);
+      window.__stats.camSent++;
+    }
+    go();
+  }, 'image/jpeg', 0.72);
+}
+
+async function keepAwake() {
+  const any = want.mic || want.speaker || want.camera;
+  try {
+    if (any && !wakeLock && 'wakeLock' in navigator) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.onrelease = () => { wakeLock = null; }; }
+    if (!any && wakeLock) { wakeLock.release(); wakeLock = null; }
+  } catch (_) {}
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { keepAwake(); if (ctx) ctx.resume(); } });
+
+function connect() {
+  if (!token) { $('st').innerHTML = '<span class="err">Abra este endereço pelo QR do Carillon (falta o código).</span>'; return; }
+  ws = new WebSocket(`wss://${location.host}/ws?t=${encodeURIComponent(token)}`);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => { $('dot').classList.add('on'); $('st').textContent = 'Conectado ao Carillon'; hello(); };
+  ws.onmessage = (e) => {
+    if (typeof e.data === 'string') { try { used = JSON.parse(e.data); ui(); if (used.camera) sendFrames(); } catch (_) {} return; }
+    const d = new DataView(e.data);
+    if (d.getUint8(0) === 1 && playNode && want.speaker) {
+      const n = (e.data.byteLength - 1) / 2, f = new Float32Array(n);
+      for (let i = 0; i < n; i++) f[i] = d.getInt16(1 + i * 2, true) / 32768;
+      window.__stats.spkBytes += n * 2;
+      playNode.port.postMessage(f, [f.buffer]);
+    }
+  };
+  ws.onclose = (e) => {
+    $('dot').classList.remove('on');
+    $('st').textContent = e.code === 1006 ? 'Sem conexão com o Carillon. Tentando de novo…' : 'Desconectado. Tentando de novo…';
+    used = { mic: false, speaker: false, camera: false }; ui();
+    setTimeout(connect, 2000);
+  };
+}
+
+$('mic').onclick = () => setMic(!want.mic);
+$('spk').onclick = () => setSpeaker(!want.speaker);
+$('cam').onclick = () => setCam(!want.camera);
+$('flip').onclick = async () => { facing = facing === 'user' ? 'environment' : 'user'; try { await startCam(); } catch (e) { alert(e.message); } };
+ui();
+connect();
+</script>
+</body>
+</html>

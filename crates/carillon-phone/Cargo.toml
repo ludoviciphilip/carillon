@@ -1,0 +1,28 @@
+[package]
+name = "carillon-phone"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Celular como microfone, alto-falante e câmera do Carillon pela rede local (HTTPS + WebSocket)"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws", "query"] }
+axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-ring"] }
+carillon-screen = { path = "../carillon-screen" }
+carillon-voice = { path = "../carillon-voice" }
+parking_lot = "0.12"
+qrcode = { version = "0.15", default-features = false }
+rand = "0.9"
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+tempfile = "3"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

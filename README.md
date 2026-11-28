@@ -188,6 +188,27 @@ Os "servidores" do Discord, sem servidor nenhum:
   - Protocolo: `Wire::Party { room, rev, by, video }`; vale a maior revisão (desempate pela
     conta), a posição é corrigida por metade do RTT.
 
+## Celular como microfone, alto-falante e câmera (fase 7)
+
+| No computador | No celular |
+|---|---|
+| ![](docs/celular-qr.png) | <img src="docs/celular-pagina.png" width="260"> |
+
+- Configurações › **Celular** → ligar → aponte a câmera do celular para o QR. Sem app: é uma
+  página que o próprio Carillon serve, **só na rede local**.
+- O navegador só libera microfone e câmera em página segura, então o Carillon gera um
+  certificado próprio (e guarda: o aviso "conexão não é particular" aparece uma vez por
+  celular). O QR leva um código secreto; sem ele o servidor recusa. "Gerar novo código" corta
+  quem tinha o antigo.
+- Do lado do computador tudo vira **dispositivo virtual**: "Celular (microfone)",
+  "Celular (alto-falante)" e "Celular (câmera)" aparecem nas listas de sempre.
+  - Microfone: PCM 48 kHz por WebSocket (AudioWorklet), entra no motor de voz como qualquer
+    microfone (supressão de ruído, cancelamento de eco).
+  - Alto-falante: o mixer da voz manda 20 ms a cada 20 ms; a página toca com ~100 ms de folga.
+  - Câmera: JPEG 1280×720 até 30 fps, decodificado e transmitido pelo mesmo caminho da webcam.
+- Servidor: `axum` + `axum-server` (rustls/ring), certificado com `rcgen`, QR com `qrcode`.
+- A página precisa ficar aberta e a tela ligada (ela pede para a tela não apagar).
+
 ## Atualização automática
 
 Ao abrir (e a cada 6 h) o app baixa `releases/latest/download/latest.json` e

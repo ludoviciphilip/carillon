@@ -18,16 +18,86 @@ use nokhwa::{
 
 use crate::{FrameFn, Order, RawFrame};
 
-/// Nomes das câmeras ligadas.
+/// Câmera que não é um dispositivo do sistema (o celular pela rede local): recebe
+/// quadros JPEG prontos.
+#[derive(Default)]
+pub struct VirtualCamera {
+    frame: parking_lot::Mutex<Option<Vec<u8>>>,
+    cv: parking_lot::Condvar,
+    /// Alguém está usando (o celular só manda quadros se for verdade).
+    pub wanted: AtomicBool,
+}
+
+impl VirtualCamera {
+    pub fn push_jpeg(&self, jpeg: Vec<u8>) {
+        *self.frame.lock() = Some(jpeg);
+        self.cv.notify_one();
+    }
+
+    fn wait(&self, timeout: std::time::Duration) -> Option<Vec<u8>> {
+        let mut f = self.frame.lock();
+        if f.is_none() {
+            self.cv.wait_for(&mut f, timeout);
+        }
+        f.take()
+    }
+}
+
+static VIRTUAL: parking_lot::Mutex<Vec<(String, Arc<VirtualCamera>)>> = parking_lot::Mutex::new(Vec::new());
+
+pub fn register_virtual(name: &str) -> Arc<VirtualCamera> {
+    let mut l = VIRTUAL.lock();
+    if let Some((_, c)) = l.iter().find(|(n, _)| n == name) {
+        return c.clone();
+    }
+    let c = Arc::new(VirtualCamera::default());
+    l.push((name.into(), c.clone()));
+    c
+}
+
+pub fn unregister_virtual(name: &str) {
+    VIRTUAL.lock().retain(|(n, _)| n != name);
+}
+
+fn virtual_cam(name: &str) -> Option<Arc<VirtualCamera>> {
+    VIRTUAL.lock().iter().find(|(n, _)| n == name).map(|x| x.1.clone())
+}
+
+/// Nomes das câmeras ligadas (as virtuais no fim).
 pub fn cameras() -> Vec<String> {
     // consultar o Media Foundation numa thread própria (a da interface é STA no Windows)
-    thread::spawn(|| nokhwa::query(ApiBackend::Auto).map(|v| v.iter().map(|c| c.human_name()).collect()).unwrap_or_default())
-        .join()
-        .unwrap_or_default()
+    let mut v: Vec<String> =
+        thread::spawn(|| nokhwa::query(ApiBackend::Auto).map(|v| v.iter().map(|c| c.human_name()).collect()).unwrap_or_default())
+            .join()
+            .unwrap_or_default();
+    v.extend(VIRTUAL.lock().iter().map(|x| x.0.clone()));
+    v
+}
+
+fn capture_virtual(cam: Arc<VirtualCamera>, mut on_frame: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) -> Result<()> {
+    cam.wanted.store(true, Ordering::Relaxed);
+    thread::Builder::new().name("carillon-camera-virtual".into()).spawn(move || {
+        let mut rgba = Vec::new();
+        while !stop.load(Ordering::Relaxed) {
+            let Some(jpeg) = cam.wait(std::time::Duration::from_millis(200)) else { continue };
+            let mut dec = zune_jpeg::JpegDecoder::new(&jpeg[..]);
+            let Ok(()) = dec.decode_headers() else { continue };
+            let Some((w, h)) = dec.dimensions() else { continue };
+            if to_rgba(FrameFormat::MJPEG, &jpeg, w, h, &mut rgba).is_ok() {
+                on_frame(RawFrame { width: w, height: h, stride: w * 4, order: Order::Rgba, data: &rgba });
+            }
+        }
+        cam.wanted.store(false, Ordering::Relaxed);
+        ended.store(true, Ordering::Relaxed);
+    })?;
+    Ok(())
 }
 
 /// Abre a câmera `name` (None = a primeira) perto de `w`x`h` a `fps`.
 pub fn capture(name: Option<String>, w: u32, h: u32, fps: u32, mut on_frame: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) -> Result<()> {
+    if let Some(cam) = name.as_deref().and_then(virtual_cam) {
+        return capture_virtual(cam, on_frame, stop, ended);
+    }
     let (tx, rx) = std::sync::mpsc::channel::<Result<()>>();
     thread::Builder::new().name("carillon-camera".into()).spawn(move || {
         let open = || -> Result<Camera> {

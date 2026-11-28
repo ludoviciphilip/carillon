@@ -9,6 +9,7 @@ mod update;
 mod autostart;
 mod screen_ui;
 mod party_ui;
+mod phone_ui;
 mod tray;
 mod voice_ui;
 
@@ -37,7 +38,7 @@ use ui::{BOLD, ICONS, MEDIUM, SEMIBOLD, avatar, avatar_presence, icon};
 const COMPOSER: &str = "composer";
 const ADD_INPUT: &str = "add-friend";
 const MSG_LOG: &str = "msg-log";
-const DEFAULT_DEV: &str = "Padrão do sistema";
+pub(crate) const DEFAULT_DEV: &str = "Padrão do sistema";
 
 pub fn main() -> iced::Result {
     update::remember_exe();
@@ -218,6 +219,7 @@ enum Msg {
     V(voice_ui::VMsg),
     S(screen_ui::SMsg),
     P(party_ui::PMsg),
+    Ph(phone_ui::PhMsg),
     DraftVoiceIn(String),
     DraftCamera(String),
     DraftVoiceOut(String),
@@ -339,6 +341,7 @@ struct App {
     vc: voice_ui::VoiceUi,
     sc: screen_ui::ScreenUi,
     pt: party_ui::PartyUi,
+    ph: phone_ui::PhoneUi,
     upd: Option<update::State>,
     upd_manual: bool,
     toasts: Vec<Toast>,
@@ -699,9 +702,13 @@ impl App {
         match msg {
             Msg::NodeReady(node) => {
                 let onboarded = node.onboarded();
+                let phone = node.flag("phone.enabled", false);
                 self.node = Some(node);
                 self.reload_friends();
                 self.reload_guilds();
+                if phone {
+                    self.phone_start();
+                }
                 let start = match std::env::var("CARILLON_START_VIEW").as_deref() {
                     Ok("add") => View::Friends(Tab::Add),
                     Ok("all") => View::Friends(Tab::All),
@@ -734,6 +741,16 @@ impl App {
                     self.modal = Some(Modal::Account(Box::new(flow)));
                 } else if std::env::var("CARILLON_START_VIEW").as_deref() == Ok("settings") {
                     self.modal = Some(Modal::Settings(self.draft()));
+                } else if std::env::var("CARILLON_START_VIEW").as_deref() == Ok("settings-phone") {
+                    if self.ph.server.is_none() {
+                        self.phone_start();
+                    }
+                    self.modal = Some(Modal::Settings(self.draft()));
+                    let snap = iced::widget::operation::snap_to(
+                        iced::widget::Id::new("settings-scroll"),
+                        iced::widget::scrollable::RelativeOffset { x: 0.0, y: 0.62 },
+                    );
+                    return Task::batch([snap, self.open_view(start)]);
                 }
                 let mut open = self.open_view(start);
                 if std::env::var("CARILLON_START_VIEW").as_deref() == Ok("call")
@@ -884,6 +901,7 @@ impl App {
             }
             Msg::S(m) => self.update_screen(m),
             Msg::P(m) => self.update_party(m),
+            Msg::Ph(m) => self.update_phone(m),
             Msg::DraftCamera(v) => {
                 if let Some(Modal::Settings(d)) = &mut self.modal {
                     d.camera = v;
@@ -926,6 +944,7 @@ impl App {
             }
             Msg::Node(e) => self.on_event(e),
             Msg::Tick => {
+                self.phone_tick();
                 // teste do "Reiniciar" (atualização) sem precisar de uma versão nova
                 if let Ok(s) = std::env::var("CARILLON_TEST_RELAUNCH")
                     && let Ok(s) = s.parse::<u64>()
@@ -2703,6 +2722,8 @@ impl App {
             }
             col = col.push(self.voice_settings(d));
             col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
+            col = col.push(self.phone_settings());
+            col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
             col = col.push(self.updates_view());
             col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
             col = col.push(self.security_view(d));
@@ -2715,7 +2736,7 @@ impl App {
                 .style(btn_primary)
                 .on_press_maybe((!d.nick.trim().is_empty()).then_some(Msg::SaveDraft)),
         ]);
-        container(scrollable(container(col).padding(iced::Padding { right: 12.0, ..Default::default() })).style(scroll))
+        container(scrollable(container(col).padding(iced::Padding { right: 12.0, ..Default::default() })).id(iced::widget::Id::new("settings-scroll")).style(scroll))
             .padding(iced::Padding { top: 26.0, bottom: 26.0, left: 26.0, right: 14.0 })
             .width(560)
             .max_height(700)

@@ -10,6 +10,7 @@ carillon-core = { path = "../carillon-core" }
 carillon-voice = { path = "../carillon-voice" }
 carillon-screen = { path = "../carillon-screen" }
 carillon-watch = { path = "../carillon-watch" }
+carillon-phone = { path = "../carillon-phone" }
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 iced = { version = "0.14", features = ["tokio", "image", "svg", "advanced"] }

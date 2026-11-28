@@ -27,6 +27,7 @@ use ringbuf::{
 };
 
 pub use dsp::{CaptureOpts, FRAME, PeerKey, RATE};
+pub mod virt;
 use dsp::{Aec, Capture, Mixer, Resampler};
 
 /// De onde vem o som.
@@ -216,13 +217,17 @@ fn list_devices(input: bool) -> Vec<String> {
     .unwrap_or_default()
 }
 
-/// Nomes dos microfones disponíveis.
+/// Nomes dos microfones disponíveis (os virtuais, como o celular, no fim).
 pub fn input_devices() -> Vec<String> {
-    list_devices(true)
+    let mut v = list_devices(true);
+    v.extend(virt::input_names());
+    v
 }
 
 pub fn output_devices() -> Vec<String> {
-    list_devices(false)
+    let mut v = list_devices(false);
+    v.extend(virt::output_names());
+    v
 }
 
 /// Configuração com buffer fixo de `frames`, se o dispositivo aceitar.
@@ -301,7 +306,9 @@ fn run(sh: Arc<Shared>, cfg: Config, mut send: Sender, ready: &std::sync::mpsc::
     let mut mic: Option<(Cons, Resampler)> = None;
     let mut mic_cons_override: Option<Cons> = None;
     let mut synthetic: Option<(Arc<Vec<f32>>, usize)> = None;
+    let mut vmic: Option<Arc<virt::VirtualInput>> = None;
     match &cfg.input {
+        Input::Device(Some(name)) if virt::input(name).is_some() => vmic = virt::input(name),
         Input::Device(name) => {
             let dev = find_device(&host, name, true)?;
             let sup = dev.default_input_config()?;
@@ -329,8 +336,10 @@ fn run(sh: Arc<Shared>, cfg: Config, mut send: Sender, ready: &std::sync::mpsc::
 
     // ---- saída
     let mut spk: Option<(Prod, Resampler, usize)> = None;
+    let mut vspk: Option<Arc<virt::VirtualOutput>> = None;
     let mut record = false;
     match &cfg.output {
+        Output::Device(Some(name)) if virt::output(name).is_some() => vspk = virt::output(name),
         Output::Device(name) => {
             let dev = find_device(&host, name, false)?;
             let sup = dev.default_output_config()?;
@@ -364,7 +373,26 @@ fn run(sh: Arc<Shared>, cfg: Config, mut send: Sender, ready: &std::sync::mpsc::
 
     let mut cap = Capture::new(*sh.opts.lock());
     // eco só existe com microfone e caixa de verdade
-    let mut aec = (mic.is_some() && spk.is_some()).then(Aec::new);
+    let mut aec = ((mic.is_some() || vmic.is_some()) && (spk.is_some() || vspk.is_some())).then(Aec::new);
+    // a página do celular mostra "em uso"
+    struct InUse(Option<Arc<virt::VirtualInput>>, Option<Arc<virt::VirtualOutput>>);
+    impl Drop for InUse {
+        fn drop(&mut self) {
+            if let Some(v) = &self.0 {
+                v.in_use.store(false, Ordering::Relaxed);
+            }
+            if let Some(v) = &self.1 {
+                v.in_use.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+    if let Some(v) = &vmic {
+        v.in_use.store(true, Ordering::Relaxed);
+    }
+    if let Some(v) = &vspk {
+        v.in_use.store(true, Ordering::Relaxed);
+    }
+    let _in_use = InUse(vmic.clone(), vspk.clone());
     let mut buf48 = Vec::with_capacity(FRAME * 4);
     let mut raw = Vec::with_capacity(FRAME * 4);
     let mut mixbuf = vec![0f32; FRAME];
@@ -388,6 +416,9 @@ fn run(sh: Arc<Shared>, cfg: Config, mut send: Sender, ready: &std::sync::mpsc::
                 raw.push(v);
             }
             rs.process(&raw, &mut buf48);
+        }
+        if let Some(v) = &vmic {
+            v.drain_into(&mut buf48);
         }
         if let Some((v, pos)) = &mut synthetic {
             for _ in 0..ticks * FRAME as u64 {
@@ -437,6 +468,13 @@ fn run(sh: Arc<Shared>, cfg: Config, mut send: Sender, ready: &std::sync::mpsc::
             None => {
                 for _ in 0..ticks {
                     sh.mixer.lock().mix(&mut mixbuf);
+                    if let Some(v) = &vspk {
+                        let out: Vec<f32> = mixbuf.iter().map(|s| if deaf { 0.0 } else { s * vol }).collect();
+                        if let Some(a) = &mut aec {
+                            a.render(&out);
+                        }
+                        v.push(&out);
+                    }
                     if record {
                         let mut r = sh.recorded.lock();
                         r.extend(mixbuf.iter().map(|s| if deaf { 0.0 } else { s * vol }));
@@ -507,6 +545,12 @@ pub mod chime {
 
     /// Toca no alto-falante (sem bloquear).
     pub fn play(kind: Kind, device: Option<String>, volume: f32) {
+        if let Some(v) = device.as_deref().and_then(crate::virt::output) {
+            let mut s = samples(kind);
+            s.iter_mut().for_each(|x| *x *= volume);
+            v.push_extra(&s);
+            return;
+        }
         thread::spawn(move || {
             let res = (|| -> Result<()> {
                 let host = cpal::default_host();
@@ -593,5 +637,41 @@ mod tests {
             assert!(s.len() > RATE as usize / 2);
             assert!(s.iter().all(|x| x.abs() < 1.0));
         }
+    }
+
+    #[test]
+    fn dispositivos_virtuais() {
+        // A fala por um "microfone" virtual; B toca numa "caixa" virtual
+        let vin = virt::register_input("Celular (teste)");
+        let vout = virt::register_output("Celular (teste saída)");
+        vout.listening.store(true, Ordering::Relaxed);
+        assert!(input_devices().contains(&"Celular (teste)".to_string()));
+        assert!(output_devices().contains(&"Celular (teste saída)".to_string()));
+        let b = Engine::start(Config { input: Input::Silence, output: Output::Device(Some("Celular (teste saída)".into())), ..Default::default() }, |_| {}).unwrap();
+        let b2 = b.clone();
+        let a = Engine::start(
+            Config {
+                input: Input::Device(Some("Celular (teste)".into())),
+                output: Output::Null { record: false },
+                capture: CaptureOpts { noise_suppression: false, ..Default::default() },
+                ..Default::default()
+            },
+            move |p| b2.push([3; 32], &p),
+        )
+        .unwrap();
+        let tone: Vec<f32> = (0..960).map(|i| 0.3 * (std::f32::consts::TAU * 300.0 * i as f32 / RATE as f32).sin()).collect();
+        let mut got = Vec::new();
+        for _ in 0..75 {
+            vin.push(&tone);
+            thread::sleep(Duration::from_millis(20));
+            got.extend(vout.take());
+        }
+        a.stop();
+        b.stop();
+        virt::unregister("Celular (teste)");
+        virt::unregister("Celular (teste saída)");
+        let rms = (got.iter().map(|v| v * v).sum::<f32>() / got.len().max(1) as f32).sqrt();
+        assert!(got.len() > RATE as usize, "a caixa virtual recebeu {} amostras", got.len());
+        assert!(rms > 0.05, "som chegou na caixa virtual: rms {rms}");
     }
 }
