@@ -32,6 +32,9 @@ pub mod camera;
 pub mod convert;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use linux::{on_portal, portal_probe};
 #[cfg(windows)]
 mod win;
 

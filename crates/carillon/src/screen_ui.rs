@@ -374,6 +374,7 @@ impl App {
             SMsg::Start => {
                 self.sc.choosing = false;
                 if self.sc.picking {
+                    self.toast("O seletor de tela do sistema já está aberto (talvez atrás desta janela).");
                     return Task::none();
                 }
                 self.sc.picking = true;

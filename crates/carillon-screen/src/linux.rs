@@ -20,6 +20,34 @@ use pw::{properties::properties, spa};
 
 use crate::{FrameFn, Order, RawFrame};
 
+/// O ashpd guarda UMA conexão D-Bus global, cujas tarefas rodam no runtime tokio em que
+/// ela nasceu. Se esse runtime morre (era um por captura), toda chamada seguinte ao portal
+/// fica esperando para sempre: a segunda vez que se compartilha a tela "não abre nada".
+/// Por isso o portal sempre roda neste runtime, que vive enquanto o app viver.
+fn portal_rt() -> &'static tokio::runtime::Runtime {
+    static RT: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("carillon-portal")
+            .enable_all()
+            .build()
+            .expect("runtime do portal")
+    })
+}
+
+/// Roda algo do portal no runtime fixo (de qualquer thread, com ou sem tokio).
+pub fn on_portal<F: std::future::Future + Send + 'static>(f: F) -> F::Output
+where
+    F::Output: Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    portal_rt().spawn(async move {
+        let _ = tx.send(f.await);
+    });
+    rx.recv().expect("runtime do portal parou")
+}
+
 async fn portal() -> Result<(OwnedFd, u32, ashpd::desktop::Session<Screencast>)> {
     let proxy = Screencast::new().await.context("o portal de captura de tela não respondeu (xdg-desktop-portal)")?;
     let session = proxy.create_session(Default::default()).await?;
@@ -43,17 +71,18 @@ async fn portal() -> Result<(OwnedFd, u32, ashpd::desktop::Session<Screencast>)>
     Ok((fd, node, session))
 }
 
+/// Só abre e fecha uma sessão do portal (sem seletor): teste de regressão.
+pub async fn portal_probe() -> Result<()> {
+    let proxy = Screencast::new().await.context("portal")?;
+    let session = proxy.create_session(Default::default()).await?;
+    session.close().await?;
+    Ok(())
+}
+
 pub fn capture(fps: u32, on_frame: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) -> Result<()> {
     let (tx, rx) = std::sync::mpsc::channel::<Result<()>>();
     thread::Builder::new().name("carillon-captura".into()).spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = tx.send(Err(e.into()));
-                return;
-            }
-        };
-        let (fd, node, session) = match rt.block_on(portal()) {
+        let (fd, node, session) = match on_portal(portal()) {
             Ok(x) => x,
             Err(e) => {
                 let _ = tx.send(Err(e));
@@ -65,7 +94,7 @@ pub fn capture(fps: u32, on_frame: FrameFn, stop: Arc<AtomicBool>, ended: Arc<At
             tracing::warn!("captura PipeWire: {e:#}");
         }
         ended.store(true, Ordering::Relaxed);
-        let _ = rt.block_on(session.close());
+        let _ = on_portal(async move { session.close().await });
     })?;
     rx.recv().map_err(|_| anyhow!("a captura parou antes de começar"))?
 }
