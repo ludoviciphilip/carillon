@@ -305,7 +305,7 @@ impl Sharer {
     }
 
     pub fn thumbnail(&self) -> Option<Thumb> {
-        self.sh.thumb.lock().clone()
+        self.sh.thumb.lock().take()
     }
 
     pub fn stats(&self) -> Stats {
@@ -567,6 +567,7 @@ mod tests {
         let px = &p.rgba[(10 * 1280 + 10) * 4..(10 * 1280 + 10) * 4 + 4];
         assert!(px[0] > 30 && px[2] > 30, "pixel {px:?}");
         assert!(s.thumbnail().is_some());
+        assert!(s.thumbnail().is_none(), "só entrega miniatura nova");
     }
 
     #[test]

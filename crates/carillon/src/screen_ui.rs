@@ -45,6 +45,9 @@ pub enum SMsg {
     StopWatch,
     Fullscreen,
     Tick,
+    /// A imagem nova já está na placa de vídeo: pode trocar sem piscar.
+    Allocated(u64, Result<image::Allocation, image::Error>, u32, u32),
+    ThumbAllocated(Result<image::Allocation, image::Error>),
 }
 
 #[derive(Default)]
@@ -54,8 +57,16 @@ pub struct ScreenUi {
     pub choosing: bool,
     pub quality: usize,
     viewer: Option<Arc<Viewer>>,
-    pub picture: Option<(image::Handle, u32, u32)>,
-    pub thumb: Option<image::Handle>,
+    /// Imagem na tela. Segurar a `Allocation` garante que ela é desenhada na hora;
+    /// a próxima só entra quando estiver carregada (o iced carrega imagens novas em
+    /// segundo plano e, sem isso, mostra um quadro vazio a cada troca: a tela pisca).
+    pub picture: Option<(image::Allocation, u32, u32)>,
+    pending: bool,
+    next: Option<carillon_screen::Picture>,
+    /// Sessão de visualização (ignora carregamentos de uma transmissão anterior).
+    generation: u64,
+    pub thumb: Option<image::Allocation>,
+    thumb_pending: bool,
     pub fullscreen: bool,
     last_frame: Option<Instant>,
     started: Option<Instant>,
@@ -95,7 +106,16 @@ impl App {
         }
         self.sc.viewer = None;
         self.sc.picture = None;
+        self.sc.next = None;
+        self.sc.pending = false;
+        self.sc.generation += 1;
         self.sc.last_frame = None;
+    }
+
+    fn allocate_picture(&mut self, p: carillon_screen::Picture) -> Task<Msg> {
+        self.sc.pending = true;
+        let (w, h, g) = (p.width, p.height, self.sc.generation);
+        image::allocate(image::Handle::from_rgba(w, h, p.rgba)).map(move |r| Msg::S(SMsg::Allocated(g, r, w, h)))
     }
 
     pub(crate) fn stop_sharing(&mut self) {
@@ -106,6 +126,7 @@ impl App {
             n.screen_stop();
         }
         self.sc.thumb = None;
+        self.sc.thumb_pending = false;
     }
 
     fn set_fullscreen(&mut self, on: bool) -> Task<Msg> {
@@ -201,11 +222,37 @@ impl App {
                 let on = !self.sc.fullscreen;
                 return self.set_fullscreen(on);
             }
+            SMsg::Allocated(g, r, w, h) => {
+                if g != self.sc.generation {
+                    return Task::none();
+                }
+                self.sc.pending = false;
+                match r {
+                    Ok(a) => self.sc.picture = Some((a, w, h)),
+                    Err(e) => tracing::debug!("imagem da tela: {e}"),
+                }
+                if let Some(p) = self.sc.next.take() {
+                    return self.allocate_picture(p);
+                }
+            }
+            SMsg::ThumbAllocated(r) => {
+                self.sc.thumb_pending = false;
+                if let Ok(a) = r
+                    && self.sc.sharer.is_some()
+                {
+                    self.sc.thumb = Some(a);
+                }
+            }
             SMsg::Tick => {
-                if let Some(v) = &self.sc.viewer {
+                let mut tasks = Vec::new();
+                if let Some(v) = self.sc.viewer.clone() {
                     if let Some(p) = v.take() {
-                        self.sc.picture = Some((image::Handle::from_rgba(p.width, p.height, p.rgba), p.width, p.height));
                         self.sc.last_frame = Some(Instant::now());
+                        if self.sc.pending {
+                            self.sc.next = Some(p); // fica só a mais nova
+                        } else {
+                            tasks.push(self.allocate_picture(p));
+                        }
                     }
                     let stalled = self.sc.last_frame.is_some_and(|t| t.elapsed() > Duration::from_secs(3));
                     if v.take_need_key() || stalled {
@@ -215,15 +262,21 @@ impl App {
                         }
                     }
                 }
-                if let Some(s) = &self.sc.sharer {
-                    if let Some(t) = s.thumbnail() {
-                        self.sc.thumb = Some(image::Handle::from_rgba(t.width, t.height, t.rgba));
+                if let Some(s) = self.sc.sharer.clone() {
+                    if !self.sc.thumb_pending
+                        && let Some(t) = s.thumbnail()
+                    {
+                        self.sc.thumb_pending = true;
+                        tasks.push(
+                            image::allocate(image::Handle::from_rgba(t.width, t.height, t.rgba)).map(|r| Msg::S(SMsg::ThumbAllocated(r))),
+                        );
                     }
                     if s.ended() {
                         self.stop_sharing();
                         self.toast("O compartilhamento de tela terminou.");
                     }
                 }
+                return Task::batch(tasks);
             }
         }
         Task::none()
@@ -270,7 +323,7 @@ impl App {
         let st = s.stats();
         let watchers = n.screen_watchers().len();
         let img: Element<_> = match &self.sc.thumb {
-            Some(h) => image(h.clone()).width(Length::Fill).content_fit(ContentFit::Contain).into(),
+            Some(a) => image(a.handle().clone()).width(Length::Fill).content_fit(ContentFit::Contain).into(),
             None => container(text("Começando…").size(12).color(MUTED)).center_x(Length::Fill).padding(14).into(),
         };
         Some(
@@ -380,7 +433,7 @@ impl App {
         let nick = self.nick_of(&u);
         let info = self.live_in_room().into_iter().find(|l| l.user == u).map(|l| l.info);
         let pic: Element<_> = match &self.sc.picture {
-            Some((h, _, _)) => image(h.clone()).width(Length::Fill).height(Length::Fill).content_fit(ContentFit::Contain).into(),
+            Some((a, _, _)) => image(a.handle().clone()).width(Length::Fill).height(Length::Fill).content_fit(ContentFit::Contain).into(),
             None => container(column![icon(&ICONS.monitor, 40.0, FAINT), text("Conectando à transmissão…").size(14).color(MUTED)].spacing(10).align_x(Alignment::Center))
                 .center(Length::Fill)
                 .into(),

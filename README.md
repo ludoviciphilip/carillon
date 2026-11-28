@@ -26,6 +26,7 @@ scripts/
   voice-shots.sh    capturas da voz (canal, chamada, chamada chegando)
   screen-e2e.sh     robô transmite 1080p para outro pela rede; conta os quadros decodificados
   screen-shots.sh   capturas do compartilhamento de tela
+  screen-flicker.sh mede se a tela assistida pisca (capturas em série do palco)
 ```
 
 ## Contas: frase de recuperação + aparelhos
