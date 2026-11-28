@@ -1,0 +1,86 @@
+//! Protocolo entre dois nós Carillon.
+//!
+//! Uma conexão QUIC por par de amigos. O primeiro stream bidirecional é o de
+//! controle (quadros `Wire`); streams seguintes começam com um byte de tipo.
+//! Quadros: u32 big-endian com o tamanho + postcard.
+
+use anyhow::{Result, bail};
+use iroh::endpoint::{RecvStream, SendStream};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+pub const ALPN: &[u8] = b"carillon/1";
+pub const PROTO_VERSION: u32 = 1;
+
+pub const STREAM_CONTROL: u8 = 1;
+pub const STREAM_FILE: u8 = 2;
+
+pub const MAX_FRAME: usize = 2 << 20;
+
+pub type MsgId = [u8; 16];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileMeta {
+    pub name: String,
+    pub size: u64,
+    pub hash: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Wire {
+    /// Primeiro quadro de cada lado.
+    /// `code`: código de amizade atual de quem manda (endereços para rediscar).
+    Hello { version: u32, nick: String, avatar: Vec<u8>, code: String },
+    /// "Quero ser seu amigo" (enviado logo após o Hello por quem adicionou).
+    FriendRequest,
+    /// Pedido aceito.
+    FriendAccept,
+    /// Amizade desfeita / pedido recusado.
+    FriendRemove,
+    /// Perfil mudou.
+    Profile { nick: String, avatar: Vec<u8> },
+    /// Mensagem direta.
+    Dm { id: MsgId, ts: i64, body: String, file: Option<FileMeta> },
+    /// Recebi a mensagem (ou o pedido de apagar) `id`.
+    Ack { id: MsgId },
+    /// Apaga a mensagem `id` (só o autor pode).
+    Delete { id: MsgId },
+    /// Está digitando.
+    Typing,
+}
+
+/// Pedido de arquivo num stream próprio.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileRequest {
+    pub id: MsgId,
+    pub offset: u64,
+}
+
+pub async fn write_frame<T: Serialize>(s: &mut SendStream, v: &T) -> Result<()> {
+    let buf = postcard::to_stdvec(v)?;
+    if buf.len() > MAX_FRAME {
+        bail!("quadro grande demais ({} bytes)", buf.len());
+    }
+    s.write_u32(buf.len() as u32).await?;
+    s.write_all(&buf).await?;
+    Ok(())
+}
+
+/// `Ok(None)` quando o stream terminou de forma limpa.
+pub async fn read_frame<T: for<'de> Deserialize<'de>>(r: &mut RecvStream) -> Result<Option<T>> {
+    let len = match r.read_u32().await {
+        Ok(l) => l as usize,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if len > MAX_FRAME {
+        bail!("quadro grande demais ({len} bytes)");
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).await?;
+    Ok(Some(postcard::from_bytes(&buf)?))
+}
+
+pub fn new_msg_id() -> MsgId {
+    rand::random()
+}

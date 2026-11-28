@@ -1,0 +1,21 @@
+[package]
+name = "carillon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Chat, voz e amigos de PC para PC, sem servidor central"
+
+[dependencies]
+carillon-core = { path = "../carillon-core" }
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+iced = { version = "0.14", features = ["tokio", "image", "svg", "advanced"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+notify-rust = "4"
+opener = { version = "0.8", features = ["reveal"] }
+rfd = { version = "0.16", default-features = false, features = ["xdg-portal", "tokio", "wayland"] }
+tokio = { version = "1", features = ["full"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+embed-resource = "3.0.12"

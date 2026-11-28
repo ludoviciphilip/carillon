@@ -1,0 +1,1702 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+//! Carillon: amigos, mensagens e arquivos de PC para PC.
+
+mod style;
+mod ui;
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+use carillon_core::{Config, EndpointId, Event, Friend, FriendState, Message, MsgId, MsgStatus, Node, is_image};
+use iced::{
+    Alignment, Element, Length, Size, Subscription, Task, alignment,
+    futures::SinkExt,
+    widget::{
+        Column, button, center, column, container, image, mouse_area, opaque, operation, progress_bar,
+        row, scrollable, space, stack, text, text_input, toggler, tooltip,
+    },
+    window,
+};
+use style::*;
+use ui::{BOLD, ICONS, MEDIUM, SEMIBOLD, avatar, avatar_presence, icon};
+
+const COMPOSER: &str = "composer";
+const ADD_INPUT: &str = "add-friend";
+const MSG_LOG: &str = "msg-log";
+
+pub fn main() -> iced::Result {
+    if std::env::var_os("RUST_LOG").is_some() {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .init();
+    }
+    let icon = window::icon::from_file_data(include_bytes!("../assets/icon-256.png"), None).ok();
+    iced::application(App::boot, App::update, App::view)
+        .title(App::title)
+        .theme(style::theme())
+        .subscription(App::subscription)
+        .font(include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/Inter-Medium.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/Inter-Bold.ttf").as_slice())
+        .default_font(ui::INTER)
+        .exit_on_close_request(false)
+        .window(window::Settings {
+            size: Size::new(1180.0, 760.0),
+            min_size: Some(Size::new(880.0, 560.0)),
+            icon,
+            #[cfg(target_os = "linux")]
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "carillon".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .run()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Online,
+    All,
+    Pending,
+    Add,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Friends(Tab),
+    Dm(EndpointId),
+}
+
+#[derive(Debug, Clone)]
+struct Draft {
+    nick: String,
+    avatar: Option<Vec<u8>>,
+    avatar_handle: Option<image::Handle>,
+    no_relay: bool,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum Msg {
+    NodeReady(Node),
+    NodeFailed(String),
+    Node(Event),
+    Tick,
+    Window(window::Event),
+    Shot(window::Screenshot),
+
+    Open(View),
+    AddCode(String),
+    AddFriend,
+    PasteCode,
+    Pasted(Option<String>),
+    Accept(EndpointId),
+    AskRemove(EndpointId),
+    Remove(EndpointId),
+    CopyCode,
+
+    Composer(String),
+    Send,
+    Attach,
+    Picked(Vec<PathBuf>),
+    Sent(Result<(), String>),
+    Hover(Option<MsgId>),
+    Unhover(MsgId),
+    Delete(MsgId),
+    CopyText(String),
+    SaveFile(MsgId),
+    OpenPath(PathBuf),
+    Reveal(PathBuf),
+
+    OpenSettings,
+    CloseModal,
+    DraftNick(String),
+    DraftRelay(bool),
+    PickAvatar,
+    AvatarPicked(Option<PathBuf>),
+    SaveDraft,
+    DismissToast(u64),
+}
+
+struct Toast {
+    id: u64,
+    text: String,
+    at: Instant,
+}
+
+enum Modal {
+    Settings(Draft),
+    Onboarding(Draft),
+    ConfirmRemove(EndpointId),
+}
+
+#[derive(Default)]
+struct App {
+    node: Option<Node>,
+    boot_error: Option<String>,
+    relay: Option<bool>,
+    me_nick: String,
+    me_avatar: Option<image::Handle>,
+    my_code: String,
+
+    friends: Vec<Friend>,
+    online: HashSet<EndpointId>,
+    avatars: HashMap<EndpointId, (usize, image::Handle)>,
+    path: Option<(bool, Duration)>,
+
+    view: Option<View>,
+    add_code: String,
+    add_status: Option<Result<String, String>>,
+    composer: String,
+    messages: Vec<Message>,
+    media: HashMap<String, (image::Handle, f32, f32)>,
+    progress: HashMap<MsgId, (u64, u64)>,
+    typing: HashMap<EndpointId, Instant>,
+    hovered: Option<MsgId>,
+    dragging: bool,
+    focused: bool,
+
+    modal: Option<Modal>,
+    toasts: Vec<Toast>,
+    toast_seq: u64,
+}
+
+fn node_worker() -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(256, async |mut out| {
+        match Node::start(Config::from_env()).await {
+            Ok((node, mut rx)) => {
+                let _ = out.send(Msg::NodeReady(node)).await;
+                while let Some(e) = rx.recv().await {
+                    if out.send(Msg::Node(e)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = out.send(Msg::NodeFailed(format!("{e:#}"))).await;
+            }
+        }
+        std::future::pending::<()>().await;
+    })
+}
+
+impl App {
+    fn boot() -> (Self, Task<Msg>) {
+        let app = App { focused: true, ..Default::default() };
+        let mut tasks = vec![];
+        // Captura automática de tela (para testes e documentação).
+        if std::env::var("CARILLON_SCREENSHOT").is_ok() {
+            let delay: u64 = std::env::var("CARILLON_SCREENSHOT_DELAY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(4);
+            tasks.push(
+                Task::future(async move { tokio::time::sleep(Duration::from_secs(delay)).await })
+                    .then(|_| window::latest())
+                    .and_then(window::screenshot)
+                    .map(Msg::Shot),
+            );
+        }
+        (app, Task::batch(tasks))
+    }
+
+    fn title(&self) -> String {
+        let unread: u32 = self.friends.iter().map(|f| f.unread).sum();
+        let pending = self.friends.iter().filter(|f| f.state == FriendState::Incoming).count() as u32;
+        match unread + pending {
+            0 => "Carillon".into(),
+            n => format!("({n}) Carillon"),
+        }
+    }
+
+    fn subscription(&self) -> Subscription<Msg> {
+        Subscription::batch([
+            Subscription::run(node_worker),
+            iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick),
+            iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Window(
+                    w @ (window::Event::Focused
+                    | window::Event::Unfocused
+                    | window::Event::FileHovered(_)
+                    | window::Event::FileDropped(_)
+                    | window::Event::FilesHoveredLeft
+                    | window::Event::CloseRequested),
+                ) => Some(Msg::Window(w)),
+                _ => None,
+            }),
+        ])
+    }
+
+    // ------------------------------------------------------------ dados
+
+    fn reload_friends(&mut self) {
+        let Some(n) = &self.node else { return };
+        self.friends = n.friends();
+        for f in &self.friends {
+            let key = f.avatar.len() ^ f.avatar.iter().take(64).fold(0usize, |a, b| a.wrapping_mul(31) + *b as usize);
+            if f.avatar.is_empty() {
+                self.avatars.remove(&f.id);
+            } else if self.avatars.get(&f.id).is_none_or(|(k, _)| *k != key) {
+                self.avatars.insert(f.id, (key, image::Handle::from_bytes(f.avatar.clone())));
+            }
+        }
+        self.online = self.friends.iter().filter(|f| n.is_online(&f.id)).map(|f| f.id).collect();
+        let (nick, av) = n.me();
+        self.me_nick = nick;
+        self.me_avatar = (!av.is_empty()).then(|| image::Handle::from_bytes(av));
+        self.my_code = n.my_code();
+    }
+
+    fn reload_messages(&mut self) {
+        let (Some(n), Some(View::Dm(peer))) = (&self.node, self.view) else { return };
+        self.messages = n.messages(&peer, 400);
+        for m in &self.messages {
+            if let (Some(f), Some(p)) = (&m.file, &m.file_path)
+                && is_image(&f.name)
+                && !self.media.contains_key(p)
+                && let Ok((w, h)) = ::image::image_dimensions(p)
+            {
+                // Cabe em 420×320 sem ampliar.
+                let s = (420.0 / w as f32).min(320.0 / h as f32).min(1.0);
+                self.media.insert(p.clone(), (image::Handle::from_path(p), w as f32 * s, h as f32 * s));
+            }
+        }
+    }
+
+    fn toast(&mut self, t: impl Into<String>) {
+        self.toast_seq += 1;
+        self.toasts.push(Toast { id: self.toast_seq, text: t.into(), at: Instant::now() });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+
+    fn friend(&self, id: &EndpointId) -> Option<&Friend> {
+        self.friends.iter().find(|f| f.id == *id)
+    }
+
+    fn open_view(&mut self, v: View) -> Task<Msg> {
+        self.view = Some(v);
+        self.hovered = None;
+        match v {
+            View::Dm(peer) => {
+                if let Some(n) = &self.node {
+                    n.mark_read(&peer);
+                    self.path = n.path_info(&peer);
+                }
+                self.composer.clear();
+                self.reload_messages();
+                Task::batch([operation::focus(COMPOSER), to_bottom()])
+            }
+            View::Friends(Tab::Add) => operation::focus(ADD_INPUT),
+            _ => Task::none(),
+        }
+    }
+
+    /// Avisa os amigos (fecha as conexões) antes de sair.
+    fn quit(&self) -> Task<Msg> {
+        match self.node.clone() {
+            Some(n) => Task::future(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(2), n.shutdown()).await;
+            })
+            .then(|_| iced::exit()),
+            None => iced::exit(),
+        }
+    }
+
+    fn draft(&self) -> Draft {
+        Draft {
+            nick: self.me_nick.clone(),
+            avatar: None,
+            avatar_handle: self.me_avatar.clone(),
+            no_relay: self.node.as_ref().is_some_and(|n| n.no_relay()),
+            error: None,
+        }
+    }
+
+    // ------------------------------------------------------------ update
+
+    fn update(&mut self, msg: Msg) -> Task<Msg> {
+        match msg {
+            Msg::NodeReady(node) => {
+                let onboarded = node.onboarded();
+                self.node = Some(node);
+                self.reload_friends();
+                let start = match std::env::var("CARILLON_START_VIEW").as_deref() {
+                    Ok("add") => View::Friends(Tab::Add),
+                    Ok("all") => View::Friends(Tab::All),
+                    Ok("pending") => View::Friends(Tab::Pending),
+                    Ok("dm") => self
+                        .friends
+                        .iter()
+                        .find(|f| f.state == FriendState::Friend)
+                        .map(|f| View::Dm(f.id))
+                        .unwrap_or(View::Friends(Tab::Online)),
+                    _ => View::Friends(if self.friends.is_empty() { Tab::Add } else { Tab::Online }),
+                };
+                if !onboarded {
+                    self.modal = Some(Modal::Onboarding(self.draft()));
+                } else if std::env::var("CARILLON_START_VIEW").as_deref() == Ok("settings") {
+                    self.modal = Some(Modal::Settings(self.draft()));
+                }
+                self.open_view(start)
+            }
+            Msg::NodeFailed(e) => {
+                self.boot_error = Some(e);
+                Task::none()
+            }
+            Msg::Node(e) => self.on_event(e),
+            Msg::Tick => {
+                self.typing.retain(|_, t| t.elapsed() < Duration::from_secs(6));
+                self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(5));
+                if let (Some(n), Some(View::Dm(p))) = (&self.node, self.view) {
+                    self.path = n.path_info(&p);
+                }
+                if let Some(n) = &self.node {
+                    let code = n.my_code();
+                    if code != self.my_code {
+                        self.my_code = code;
+                    }
+                }
+                Task::none()
+            }
+            Msg::Window(e) => {
+                match e {
+                    window::Event::Focused => {
+                        self.focused = true;
+                        if let (Some(n), Some(View::Dm(p))) = (&self.node, self.view) {
+                            n.mark_read(&p);
+                        }
+                    }
+                    window::Event::Unfocused => self.focused = false,
+                    window::Event::FileHovered(_) => self.dragging = true,
+                    window::Event::FilesHoveredLeft => self.dragging = false,
+                    window::Event::FileDropped(p) => {
+                        self.dragging = false;
+                        return self.update(Msg::Picked(vec![p]));
+                    }
+                    window::Event::CloseRequested => return self.quit(),
+                    _ => {}
+                }
+                Task::none()
+            }
+            Msg::Shot(s) => {
+                if let Ok(path) = std::env::var("CARILLON_SCREENSHOT")
+                    && let Some(img) = ::image::RgbaImage::from_raw(s.size.width, s.size.height, s.rgba.to_vec())
+                {
+                    let _ = img.save(&path);
+                    println!("screenshot: {path}");
+                }
+                if std::env::var("CARILLON_EXIT_AFTER_SHOT").is_ok() {
+                    return self.quit();
+                }
+                Task::none()
+            }
+
+            Msg::Open(v) => self.open_view(v),
+            Msg::AddCode(s) => {
+                self.add_code = s;
+                self.add_status = None;
+                Task::none()
+            }
+            Msg::PasteCode => iced::clipboard::read().map(Msg::Pasted),
+            Msg::Pasted(s) => {
+                if let Some(s) = s {
+                    self.add_code = s.trim().to_string();
+                    self.add_status = None;
+                }
+                Task::none()
+            }
+            Msg::AddFriend => {
+                let Some(n) = &self.node else { return Task::none() };
+                self.add_status = Some(match n.add_friend(&self.add_code) {
+                    Ok(nick) => {
+                        self.add_code.clear();
+                        Ok(format!("Pedido enviado para {nick}. Assim que {nick} aceitar, vocês podem conversar."))
+                    }
+                    Err(e) => Err(format!("{e:#}")),
+                });
+                self.reload_friends();
+                Task::none()
+            }
+            Msg::Accept(id) => {
+                if let Some(n) = &self.node
+                    && let Err(e) = n.accept_friend(&id)
+                {
+                    self.toast(format!("{e:#}"));
+                }
+                self.reload_friends();
+                Task::none()
+            }
+            Msg::AskRemove(id) => {
+                self.modal = Some(Modal::ConfirmRemove(id));
+                Task::none()
+            }
+            Msg::Remove(id) => {
+                self.modal = None;
+                if let Some(n) = &self.node
+                    && let Err(e) = n.remove_friend(&id)
+                {
+                    self.toast(format!("{e:#}"));
+                }
+                if self.view == Some(View::Dm(id)) {
+                    self.view = Some(View::Friends(Tab::All));
+                }
+                self.reload_friends();
+                Task::none()
+            }
+            Msg::CopyCode => {
+                self.toast("Código copiado. Mande para quem você quer adicionar.");
+                iced::clipboard::write(self.my_code.clone())
+            }
+
+            Msg::Composer(s) => {
+                if let (Some(n), Some(View::Dm(p))) = (&self.node, self.view)
+                    && !s.is_empty()
+                {
+                    n.typing(&p);
+                }
+                self.composer = s;
+                Task::none()
+            }
+            Msg::Send => {
+                let (Some(n), Some(View::Dm(p))) = (&self.node, self.view) else { return Task::none() };
+                if self.composer.trim().is_empty() {
+                    return Task::none();
+                }
+                match n.send_text(&p, &self.composer) {
+                    Ok(_) => self.composer.clear(),
+                    Err(e) => self.toast(format!("{e:#}")),
+                }
+                Task::none()
+            }
+            Msg::Attach => Task::future(async {
+                rfd::AsyncFileDialog::new()
+                    .set_title("Enviar arquivos")
+                    .pick_files()
+                    .await
+                    .map(|v| v.into_iter().map(|f| f.path().to_path_buf()).collect())
+                    .unwrap_or_default()
+            })
+            .map(Msg::Picked),
+            Msg::Picked(paths) => {
+                let (Some(n), Some(View::Dm(p))) = (self.node.clone(), self.view) else {
+                    if !paths.is_empty() {
+                        self.toast("Abra uma conversa para enviar arquivos.");
+                    }
+                    return Task::none();
+                };
+                let caption = std::mem::take(&mut self.composer);
+                Task::batch(paths.into_iter().enumerate().map(|(i, path)| {
+                    let n = n.clone();
+                    let cap = if i == 0 { caption.clone() } else { String::new() };
+                    Task::future(async move {
+                        n.send_file(&p, path, &cap).await.map(|_| ()).map_err(|e| format!("{e:#}"))
+                    })
+                    .map(Msg::Sent)
+                }))
+            }
+            Msg::Sent(r) => {
+                if let Err(e) = r {
+                    self.toast(e);
+                }
+                Task::none()
+            }
+            Msg::Hover(id) => {
+                self.hovered = id;
+                Task::none()
+            }
+            Msg::Unhover(id) => {
+                if self.hovered == Some(id) {
+                    self.hovered = None;
+                }
+                Task::none()
+            }
+            Msg::Delete(id) => {
+                if let Some(n) = &self.node
+                    && let Err(e) = n.delete_message(&id)
+                {
+                    self.toast(format!("{e:#}"));
+                }
+                Task::none()
+            }
+            Msg::CopyText(s) => {
+                self.toast("Mensagem copiada");
+                iced::clipboard::write(s)
+            }
+            Msg::SaveFile(id) => {
+                if let Some(n) = &self.node
+                    && let Err(e) = n.save_file(&id)
+                {
+                    self.toast(format!("{e:#}"));
+                }
+                Task::none()
+            }
+            Msg::OpenPath(p) => {
+                let _ = opener::open(&p);
+                Task::none()
+            }
+            Msg::Reveal(p) => {
+                let _ = opener::reveal(&p);
+                Task::none()
+            }
+
+            Msg::OpenSettings => {
+                self.modal = Some(Modal::Settings(self.draft()));
+                Task::none()
+            }
+            Msg::CloseModal => {
+                if let Some(Modal::Onboarding(_)) = self.modal {
+                    return Task::none();
+                }
+                self.modal = None;
+                Task::none()
+            }
+            Msg::DraftNick(s) => {
+                if let Some(Modal::Settings(d) | Modal::Onboarding(d)) = &mut self.modal {
+                    d.nick = s.chars().take(32).collect();
+                    d.error = None;
+                }
+                Task::none()
+            }
+            Msg::DraftRelay(v) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.no_relay = v;
+                }
+                Task::none()
+            }
+            Msg::PickAvatar => Task::future(async {
+                rfd::AsyncFileDialog::new()
+                    .set_title("Escolher foto")
+                    .add_filter("Imagens", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+                    .pick_file()
+                    .await
+                    .map(|f| f.path().to_path_buf())
+            })
+            .map(Msg::AvatarPicked),
+            Msg::AvatarPicked(p) => {
+                if let Some(p) = p
+                    && let Some(Modal::Settings(d) | Modal::Onboarding(d)) = &mut self.modal
+                {
+                    match carillon_core::make_avatar(&p) {
+                        Ok(bytes) => {
+                            d.avatar_handle = Some(image::Handle::from_bytes(bytes.clone()));
+                            d.avatar = Some(bytes);
+                        }
+                        Err(e) => d.error = Some(format!("Não consegui abrir a imagem: {e}")),
+                    }
+                }
+                Task::none()
+            }
+            Msg::SaveDraft => {
+                let Some(n) = self.node.clone() else { return Task::none() };
+                let Some(Modal::Settings(d) | Modal::Onboarding(d)) = &mut self.modal else {
+                    return Task::none();
+                };
+                if let Err(e) = n.set_profile(&d.nick, d.avatar.clone()) {
+                    d.error = Some(format!("{e:#}"));
+                    return Task::none();
+                }
+                let relay_changed = d.no_relay != n.no_relay();
+                if relay_changed {
+                    let _ = n.set_no_relay(d.no_relay);
+                }
+                if matches!(self.modal, Some(Modal::Onboarding(_))) {
+                    let _ = n.set_onboarded();
+                }
+                self.modal = None;
+                self.reload_friends();
+                if relay_changed {
+                    self.toast("Modo de rede salvo. Feche e abra o Carillon para aplicar.");
+                }
+                Task::none()
+            }
+            Msg::DismissToast(id) => {
+                self.toasts.retain(|t| t.id != id);
+                Task::none()
+            }
+        }
+    }
+
+    fn on_event(&mut self, e: Event) -> Task<Msg> {
+        match e {
+            Event::Network { relay } => self.relay = Some(relay),
+            Event::FriendsChanged => {
+                self.reload_friends();
+                if let Some(View::Dm(p)) = self.view
+                    && self.friend(&p).is_none()
+                {
+                    self.view = Some(View::Friends(Tab::All));
+                }
+            }
+            Event::Presence { peer, online } => {
+                if online {
+                    self.online.insert(peer);
+                } else {
+                    self.online.remove(&peer);
+                    self.typing.remove(&peer);
+                }
+                if self.view == Some(View::Dm(peer))
+                    && let Some(n) = &self.node
+                {
+                    self.path = n.path_info(&peer);
+                }
+                self.reload_friends();
+            }
+            Event::Message { peer, id, new } => {
+                let viewing = self.view == Some(View::Dm(peer));
+                if new
+                    && let Some(n) = &self.node
+                    && let Some(m) = n.message(&id)
+                    && !m.outgoing
+                {
+                    self.typing.remove(&peer);
+                    if viewing && self.focused {
+                        n.mark_read(&peer);
+                    } else {
+                        let nick = self.friend(&peer).map(|f| f.nick.clone()).unwrap_or_default();
+                        let body = if m.body.is_empty() {
+                            m.file.as_ref().map(|f| format!("📎 {}", f.name)).unwrap_or_default()
+                        } else {
+                            m.body.clone()
+                        };
+                        notify(&nick, &body);
+                    }
+                }
+                if viewing {
+                    self.reload_messages();
+                    self.progress.remove(&id);
+                    if new {
+                        return to_bottom();
+                    }
+                }
+            }
+            Event::Typing { peer } => {
+                self.typing.insert(peer, Instant::now());
+            }
+            Event::FileProgress { id, done, total } => {
+                self.progress.insert(id, (done, total));
+            }
+            Event::FileSaved { id, path } => {
+                self.progress.remove(&id);
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.toast(format!("Salvo em Downloads/Carillon: {name}"));
+                let _ = opener::reveal(&path);
+            }
+            Event::Notice(s) => self.toast(s),
+        }
+        Task::none()
+    }
+
+    // ------------------------------------------------------------ view
+
+    fn view(&self) -> Element<'_, Msg> {
+        if self.node.is_none() {
+            return self.splash();
+        }
+        let body = row![self.rail(), self.sidebar(), self.main()].height(Length::Fill);
+        let mut layers = stack![body].width(Length::Fill).height(Length::Fill);
+        if self.dragging
+            && let Some(View::Dm(p)) = self.view
+        {
+            let nick = self.friend(&p).map(|f| f.nick.as_str()).unwrap_or("");
+            layers = layers.push(
+                container(
+                    container(
+                        column![
+                            icon(&ICONS.paperclip, 40.0, ACCENT),
+                            text(format!("Solte para enviar a {nick}")).size(20).font(SEMIBOLD),
+                            text("Os arquivos vão direto do seu PC para o dele.").size(13).color(MUTED),
+                        ]
+                        .spacing(10)
+                        .align_x(Alignment::Center),
+                    )
+                    .padding(36)
+                    .style(modal_card),
+                )
+                .center(Length::Fill)
+                .style(backdrop),
+            );
+        }
+        if let Some(m) = &self.modal {
+            layers = layers.push(self.modal_view(m));
+        }
+        if !self.toasts.is_empty() {
+            layers = layers.push(self.toasts_view());
+        }
+        layers.into()
+    }
+
+    fn splash(&self) -> Element<'_, Msg> {
+        let inner: Element<_> = match &self.boot_error {
+            Some(e) => column![
+                ui::logo(88.0),
+                text("Não deu para iniciar o Carillon").size(22).font(SEMIBOLD),
+                text(e.clone()).size(13).color(MUTED),
+            ]
+            .spacing(14)
+            .align_x(Alignment::Center)
+            .into(),
+            None => column![
+                ui::logo(96.0),
+                text("Carillon").size(28).font(BOLD).color(ACCENT2),
+                text("Preparando sua conexão…").size(14).color(MUTED),
+            ]
+            .spacing(12)
+            .align_x(Alignment::Center)
+            .into(),
+        };
+        center(inner).style(bg(MAIN)).into()
+    }
+
+    fn rail(&self) -> Element<'_, Msg> {
+        let home = tooltip(
+            button(center(ui::logo(30.0)).width(48).height(48))
+                .padding(0)
+                .style(btn_rail(true))
+                .on_press(Msg::Open(View::Friends(Tab::Online))),
+            container(text("Mensagens diretas").size(13)).padding([6, 10]).style(toast),
+            tooltip::Position::Right,
+        );
+        let add_server = tooltip(
+            button(center(icon(&ICONS.plus, 22.0, GOOD)).width(48).height(48))
+                .padding(0)
+                .style(btn_rail(false)),
+            container(
+                column![
+                    text("Servidores").size(13).font(SEMIBOLD),
+                    text("Chegam na próxima fase").size(12).color(MUTED)
+                ]
+                .spacing(2),
+            )
+            .padding([6, 10])
+            .style(toast),
+            tooltip::Position::Right,
+        );
+        container(
+            column![
+                home,
+                container(space().height(2)).width(32).style(bg(LINE2)),
+                add_server
+            ]
+            .spacing(10)
+            .align_x(Alignment::Center),
+        )
+        .padding([12, 12])
+        .height(Length::Fill)
+        .style(bg(RAIL))
+        .into()
+    }
+
+    fn sidebar(&self) -> Element<'_, Msg> {
+        let friends_active = matches!(self.view, Some(View::Friends(_)));
+        let pending = self.friends.iter().filter(|f| f.state == FriendState::Incoming).count();
+        let mut friends_btn = row![
+            icon(&ICONS.users, 18.0, if friends_active { TEXT } else { MUTED }),
+            text("Amigos").size(15).font(MEDIUM)
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        if pending > 0 {
+            friends_btn = friends_btn.push(space::horizontal()).push(
+                container(text(pending.to_string()).size(11).font(BOLD)).padding([1, 7]).style(badge(BAD)),
+            );
+        }
+        let header = column![
+            button(friends_btn.width(Length::Fill))
+                .width(Length::Fill)
+                .padding([9, 10])
+                .style(btn_item(friends_active))
+                .on_press(Msg::Open(View::Friends(Tab::Online))),
+        ]
+        .padding([10, 8]);
+
+        let mut dms = Column::new().spacing(2).padding([0, 8]);
+        for f in self.friends.iter().filter(|f| f.state == FriendState::Friend) {
+            let active = self.view == Some(View::Dm(f.id));
+            let online = self.online.contains(&f.id);
+            let typing = self.typing.contains_key(&f.id);
+            let sub: Element<_> = if typing {
+                text("digitando…").size(12).color(ACCENT).into()
+            } else if online {
+                text("online").size(12).color(MUTED).into()
+            } else {
+                text(ui::fmt_last_seen(f.last_seen)).size(12).color(FAINT).into()
+            };
+            let mut r = row![
+                avatar_presence(self.avatars.get(&f.id).map(|a| &a.1), &f.nick, &f.id, 34.0, online, SIDEBAR),
+                column![
+                    text(f.nick.clone())
+                        .size(15)
+                        .font(if f.unread > 0 { SEMIBOLD } else { MEDIUM })
+                        .color(if f.unread > 0 || active { TEXT } else { MUTED })
+                        .wrapping(text::Wrapping::None),
+                    sub
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+            ]
+            .spacing(11)
+            .align_y(Alignment::Center);
+            if f.unread > 0 {
+                r = r.push(
+                    container(text(f.unread.min(99).to_string()).size(11).font(BOLD))
+                        .padding([1, 7])
+                        .style(badge(BAD)),
+                );
+            }
+            dms = dms.push(
+                button(r)
+                    .width(Length::Fill)
+                    .padding([6, 8])
+                    .style(btn_item(active))
+                    .on_press(Msg::Open(View::Dm(f.id))),
+            );
+        }
+        let list = scrollable(column![
+            container(text("MENSAGENS DIRETAS").size(11).font(SEMIBOLD).color(FAINT)).padding([6, 18]),
+            dms,
+        ])
+        .style(scroll)
+        .height(Length::Fill);
+
+        // painel do usuário
+        let net = match (self.relay, self.node.as_ref().is_some_and(|n| n.no_relay())) {
+            (_, true) => ("Modo privado", WARN),
+            (Some(true), _) => ("Conectado", GOOD),
+            (Some(false), _) => ("Sem relay: só direto", WARN),
+            (None, _) => ("Conectando…", MUTED),
+        };
+        let me_av: Element<_> = match self.node.as_ref().map(|n| n.id()) {
+            Some(id) => avatar_presence(self.me_avatar.as_ref(), &self.me_nick, &id, 36.0, true, USER_PANEL),
+            None => space().into(),
+        };
+        let user = container(
+            row![
+                me_av,
+                column![
+                    text(self.me_nick.clone()).size(14).font(SEMIBOLD).wrapping(text::Wrapping::None),
+                    text(net.0).size(12).color(net.1),
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                tooltip(
+                    button(icon(&ICONS.copy, 17.0, MUTED)).padding(7).style(btn_ghost).on_press(Msg::CopyCode),
+                    container(text("Copiar meu código").size(12)).padding([5, 9]).style(toast),
+                    tooltip::Position::Top,
+                ),
+                tooltip(
+                    button(icon(&ICONS.settings, 18.0, MUTED)).padding(7).style(btn_ghost).on_press(Msg::OpenSettings),
+                    container(text("Configurações").size(12)).padding([5, 9]).style(toast),
+                    tooltip::Position::Top,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 10])
+        .style(bg(USER_PANEL));
+
+        container(column![header, list, user])
+            .width(272)
+            .height(Length::Fill)
+            .style(bg(SIDEBAR))
+            .into()
+    }
+
+    fn main(&self) -> Element<'_, Msg> {
+        let content = match self.view {
+            Some(View::Dm(p)) => match self.friend(&p) {
+                Some(f) => self.dm_view(f),
+                None => self.friends_view(Tab::All),
+            },
+            Some(View::Friends(t)) => self.friends_view(t),
+            None => space().into(),
+        };
+        container(content).width(Length::Fill).height(Length::Fill).style(bg(MAIN)).into()
+    }
+
+    // ---------- amigos
+
+    fn friends_view(&self, tab: Tab) -> Element<'_, Msg> {
+        let pending = self.friends.iter().filter(|f| f.state != FriendState::Friend).count();
+        let tab_btn = |label: String, t: Tab| {
+            button(text(label).size(14).font(MEDIUM))
+                .padding([6, 12])
+                .style(btn_tab(tab == t))
+                .on_press(Msg::Open(View::Friends(t)))
+        };
+        let header = container(
+            row![
+                icon(&ICONS.users, 20.0, MUTED),
+                text("Amigos").size(16).font(SEMIBOLD),
+                container(space().width(1).height(22)).style(bg(LINE2)),
+                tab_btn("Online".into(), Tab::Online),
+                tab_btn("Todos".into(), Tab::All),
+                tab_btn(
+                    if pending > 0 { format!("Pendentes · {pending}") } else { "Pendentes".into() },
+                    Tab::Pending
+                ),
+                space::horizontal(),
+                button(
+                    row![
+                        icon(&ICONS.user_plus, 16.0, if tab == Tab::Add { ACCENT } else { ACCENT_INK }),
+                        text("Adicionar amigo").size(14).font(SEMIBOLD)
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                )
+                .padding([7, 14])
+                .style(if tab == Tab::Add { btn_secondary } else { btn_primary })
+                .on_press(Msg::Open(View::Friends(Tab::Add))),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([12, 20])
+        .style(header_bar);
+
+        let body: Element<_> = match tab {
+            Tab::Add => self.add_view(),
+            _ => {
+                let list: Vec<&Friend> = self
+                    .friends
+                    .iter()
+                    .filter(|f| match tab {
+                        Tab::Online => f.state == FriendState::Friend && self.online.contains(&f.id),
+                        Tab::All => f.state == FriendState::Friend,
+                        Tab::Pending => f.state != FriendState::Friend,
+                        Tab::Add => false,
+                    })
+                    .collect();
+                if list.is_empty() {
+                    let (title, sub) = match tab {
+                        Tab::Online => ("Ninguém online agora", "Quando um amigo abrir o Carillon, ele aparece aqui."),
+                        Tab::Pending => ("Nenhum pedido pendente", "Pedidos de amizade enviados e recebidos aparecem aqui."),
+                        _ => ("Você ainda não tem amigos aqui", "Troque códigos com alguém para começar a conversar."),
+                    };
+                    empty_state(title, sub, tab != Tab::Pending)
+                } else {
+                    let label = match tab {
+                        Tab::Online => format!("ONLINE — {}", list.len()),
+                        Tab::All => format!("TODOS OS AMIGOS — {}", list.len()),
+                        _ => format!("PENDENTES — {}", list.len()),
+                    };
+                    let mut col = Column::new().spacing(2);
+                    col = col.push(container(text(label).size(11).font(SEMIBOLD).color(FAINT)).padding([4, 12]));
+                    for f in list {
+                        col = col.push(self.friend_row(f));
+                    }
+                    scrollable(container(col).padding([16, 20])).style(scroll).height(Length::Fill).into()
+                }
+            }
+        };
+        column![header, body].into()
+    }
+
+    fn friend_row<'a>(&'a self, f: &'a Friend) -> Element<'a, Msg> {
+        let online = self.online.contains(&f.id);
+        let (status, color) = match f.state {
+            FriendState::Incoming => ("Quer ser seu amigo".to_string(), ACCENT),
+            FriendState::Outgoing => ("Pedido enviado · aguardando".to_string(), MUTED),
+            FriendState::Friend if online => ("Online".to_string(), GOOD),
+            FriendState::Friend => (ui::fmt_last_seen(f.last_seen), FAINT),
+        };
+        let round = |h: &iced::widget::svg::Handle, c, m: Msg, tip: &'static str| {
+            tooltip(
+                button(center(icon(h, 17.0, c)).width(36).height(36))
+                    .padding(0)
+                    .style(round_btn)
+                    .on_press(m),
+                container(text(tip).size(12)).padding([5, 9]).style(toast),
+                tooltip::Position::Top,
+            )
+        };
+        let actions: Element<_> = match f.state {
+            FriendState::Incoming => row![
+                round(&ICONS.check, GOOD, Msg::Accept(f.id), "Aceitar"),
+                round(&ICONS.x, BAD, Msg::Remove(f.id), "Recusar"),
+            ]
+            .spacing(8)
+            .into(),
+            FriendState::Outgoing => round(&ICONS.x, MUTED, Msg::Remove(f.id), "Cancelar pedido").into(),
+            FriendState::Friend => row![
+                round(&ICONS.message, TEXT, Msg::Open(View::Dm(f.id)), "Mensagem"),
+                round(&ICONS.trash, BAD, Msg::AskRemove(f.id), "Desfazer amizade"),
+            ]
+            .spacing(8)
+            .into(),
+        };
+        let r = row![
+            avatar_presence(self.avatars.get(&f.id).map(|a| &a.1), &f.nick, &f.id, 38.0, online, MAIN),
+            column![
+                text(f.nick.clone()).size(15).font(SEMIBOLD),
+                text(status).size(12).color(color)
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            actions,
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        let content = container(r).padding([10, 12]);
+        if f.state == FriendState::Friend {
+            button(content)
+                .padding(0)
+                .width(Length::Fill)
+                .style(btn_item(false))
+                .on_press(Msg::Open(View::Dm(f.id)))
+                .into()
+        } else {
+            container(content).width(Length::Fill).into()
+        }
+    }
+
+    fn add_view(&self) -> Element<'_, Msg> {
+        let status: Element<_> = match &self.add_status {
+            Some(Ok(s)) => text(s.clone()).size(13).color(GOOD).into(),
+            Some(Err(s)) => text(s.clone()).size(13).color(BAD).into(),
+            None => text("O código começa com CAR. Ele leva só o seu ID público e como te encontrar — nenhuma senha.")
+                .size(13)
+                .color(FAINT)
+                .into(),
+        };
+        let input = text_input("Cole aqui o código do seu amigo (CAR…)", &self.add_code)
+            .id(ADD_INPUT)
+            .on_input(Msg::AddCode)
+            .on_submit(Msg::AddFriend)
+            .padding([12, 14])
+            .size(14)
+            .style(style::input);
+        let send = button(text("Enviar pedido").size(14).font(SEMIBOLD))
+            .padding([12, 18])
+            .style(btn_primary)
+            .on_press_maybe((!self.add_code.trim().is_empty()).then_some(Msg::AddFriend));
+        let paste = tooltip(
+            button(icon(&ICONS.copy, 18.0, MUTED)).padding(11).style(btn_secondary).on_press(Msg::PasteCode),
+            container(text("Colar da área de transferência").size(12)).padding([5, 9]).style(toast),
+            tooltip::Position::Top,
+        );
+        let add = container(
+            column![
+                text("Adicionar amigo").size(18).font(BOLD),
+                text("Cole o código que seu amigo te mandou. Vocês conversam direto, de PC para PC.")
+                    .size(14)
+                    .color(MUTED),
+                row![input, paste, send].spacing(8).align_y(Alignment::Center),
+                status,
+            ]
+            .spacing(12),
+        )
+        .padding(22)
+        .style(card);
+
+        let mine = container(
+            column![
+                row![
+                    text("Seu código").size(18).font(BOLD),
+                    space::horizontal(),
+                    button(
+                        row![icon(&ICONS.copy, 16.0, ACCENT_INK), text("Copiar código").size(14).font(SEMIBOLD)]
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                    )
+                    .padding([9, 14])
+                    .style(btn_primary)
+                    .on_press(Msg::CopyCode),
+                ]
+                .align_y(Alignment::Center),
+                text("Mande este código para quem você quer adicionar (WhatsApp, Discord, e-mail…).")
+                    .size(14)
+                    .color(MUTED),
+                container(text(self.my_code.clone()).size(13).color(ACCENT2).wrapping(text::Wrapping::Glyph))
+                    .padding([12, 14])
+                    .width(Length::Fill)
+                    .style(panel(CODE_BG, 10.0)),
+                text("Seu ID nunca muda. Os endereços dentro do código podem mudar; se um amigo não conseguir te achar, mande o código de novo.")
+                    .size(12)
+                    .color(FAINT),
+            ]
+            .spacing(12),
+        )
+        .padding(22)
+        .style(card);
+
+        scrollable(container(column![add, mine].spacing(18).max_width(760)).padding([22, 24]))
+            .style(scroll)
+            .height(Length::Fill)
+            .into()
+    }
+
+    // ---------- conversa
+
+    fn dm_view<'a>(&'a self, f: &'a Friend) -> Element<'a, Msg> {
+        let online = self.online.contains(&f.id);
+        let path_chip: Element<_> = match (online, self.path) {
+            (true, Some((true, rtt))) => container(text(format!("P2P direto · {} ms", rtt.as_millis())).size(12))
+                .padding([3, 10])
+                .style(chip(GOOD))
+                .into(),
+            (true, Some((false, rtt))) => container(text(format!("via relay · {} ms", rtt.as_millis())).size(12))
+                .padding([3, 10])
+                .style(chip(WARN))
+                .into(),
+            (true, None) => container(text("online").size(12)).padding([3, 10]).style(chip(GOOD)).into(),
+            (false, _) => container(text(ui::fmt_last_seen(f.last_seen)).size(12))
+                .padding([3, 10])
+                .style(chip(MUTED))
+                .into(),
+        };
+        let header = container(
+            row![
+                avatar_presence(self.avatars.get(&f.id).map(|a| &a.1), &f.nick, &f.id, 30.0, online, MAIN),
+                text(f.nick.clone()).size(16).font(SEMIBOLD),
+                path_chip,
+                space::horizontal(),
+                tooltip(
+                    button(icon(&ICONS.volume, 20.0, FAINT)).padding(8).style(btn_ghost),
+                    container(
+                        column![
+                            text("Chamada de voz").size(12).font(SEMIBOLD),
+                            text("Chega na fase de voz").size(11).color(MUTED)
+                        ]
+                        .spacing(1)
+                    )
+                    .padding([5, 9])
+                    .style(toast),
+                    tooltip::Position::Bottom,
+                ),
+                tooltip(
+                    button(icon(&ICONS.trash, 19.0, FAINT)).padding(8).style(btn_ghost).on_press(Msg::AskRemove(f.id)),
+                    container(text("Desfazer amizade").size(12)).padding([5, 9]).style(toast),
+                    tooltip::Position::Bottom,
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 18])
+        .style(header_bar);
+
+        // mensagens
+        let mut col = Column::new();
+        col = col.push(self.dm_intro(f));
+        let mut prev: Option<&Message> = None;
+        for m in &self.messages {
+            let grouped =
+                prev.is_some_and(|p| p.outgoing == m.outgoing && m.ts - p.ts < 5 * 60 * 1000 && !p.deleted);
+            col = col.push(self.message_view(f, m, grouped));
+            prev = Some(m);
+        }
+        let log = scrollable(container(col).padding(iced::Padding { top: 8.0, bottom: 18.0, left: 0.0, right: 0.0 }))
+            .id(MSG_LOG)
+            .anchor_bottom()
+            .style(scroll)
+            .height(Length::Fill);
+
+        // compositor
+        let typing: Element<_> = if self.typing.contains_key(&f.id) {
+            text(format!("{} está digitando…", f.nick)).size(12).color(MUTED).into()
+        } else {
+            text(" ").size(12).into()
+        };
+        let placeholder = if online {
+            format!("Conversar com {}", f.nick)
+        } else {
+            format!("Escrever para {} (entrega quando ficar online)", f.nick)
+        };
+        let can_send = !self.composer.trim().is_empty();
+        let composer = container(
+            row![
+                tooltip(
+                    button(icon(&ICONS.paperclip, 20.0, MUTED)).padding(8).style(btn_ghost).on_press(Msg::Attach),
+                    container(text("Enviar arquivo (ou arraste para a janela)").size(12)).padding([5, 9]).style(toast),
+                    tooltip::Position::Top,
+                ),
+                text_input(&placeholder, &self.composer)
+                    .id(COMPOSER)
+                    .on_input(Msg::Composer)
+                    .on_submit(Msg::Send)
+                    .padding([10, 4])
+                    .size(15)
+                    .style(input_bare),
+                button(icon(&ICONS.send, 19.0, if can_send { ACCENT } else { FAINT }))
+                    .padding(8)
+                    .style(btn_ghost)
+                    .on_press_maybe(can_send.then_some(Msg::Send)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 8])
+        .style(style::composer);
+
+        column![
+            header,
+            log,
+            container(column![composer, container(typing).padding([3, 6])].spacing(2)).padding(iced::Padding {
+                top: 0.0,
+                bottom: 6.0,
+                left: 18.0,
+                right: 18.0
+            })
+        ]
+        .into()
+    }
+
+    fn dm_intro<'a>(&'a self, f: &'a Friend) -> Element<'a, Msg> {
+        container(
+            column![
+                avatar(self.avatars.get(&f.id).map(|a| &a.1), &f.nick, &f.id, 76.0),
+                text(f.nick.clone()).size(26).font(BOLD),
+                text(format!(
+                    "Este é o começo da sua conversa com {}. As mensagens vão direto entre os dois PCs e ficam guardadas só neles.",
+                    f.nick
+                ))
+                .size(14)
+                .color(MUTED),
+            ]
+            .spacing(8),
+        )
+        .padding(iced::Padding { top: 28.0, bottom: 18.0, left: 20.0, right: 20.0 })
+        .into()
+    }
+
+    fn message_view<'a>(&'a self, f: &'a Friend, m: &'a Message, grouped: bool) -> Element<'a, Msg> {
+        let me_id = self.node.as_ref().map(|n| n.id()).unwrap_or(f.id);
+        let (nick, av, id) = if m.outgoing {
+            (self.me_nick.as_str(), self.me_avatar.as_ref(), me_id)
+        } else {
+            (f.nick.as_str(), self.avatars.get(&f.id).map(|a| &a.1), f.id)
+        };
+        let hovered = self.hovered == Some(m.id);
+
+        let mut body = Column::new().spacing(6);
+        if m.deleted {
+            body = body.push(
+                text("Mensagem apagada")
+                    .size(14)
+                    .color(FAINT)
+                    .font(iced::Font { style: iced::font::Style::Italic, ..ui::INTER }),
+            );
+        } else {
+            if !m.body.is_empty() {
+                body = body.push(text(m.body.clone()).size(15).color(TEXT).line_height(1.4));
+            }
+            if let Some(file) = &m.file {
+                body = body.push(self.file_view(m, file));
+            }
+        }
+
+        let status: Element<_> = if m.outgoing && !m.deleted {
+            match m.status {
+                MsgStatus::Delivered => tooltip(
+                    icon(&ICONS.check_check, 14.0, GOOD),
+                    container(text("Entregue").size(12)).padding([4, 8]).style(toast),
+                    tooltip::Position::Top,
+                )
+                .into(),
+                MsgStatus::Pending => tooltip(
+                    icon(&ICONS.check, 14.0, FAINT),
+                    container(
+                        text(if self.online.contains(&f.id) {
+                            "Enviando…"
+                        } else {
+                            "Pendente: entrega quando ficar online"
+                        })
+                        .size(12),
+                    )
+                    .padding([4, 8])
+                    .style(toast),
+                    tooltip::Position::Top,
+                )
+                .into(),
+            }
+        } else {
+            space().into()
+        };
+
+        let line: Element<_> = if grouped {
+            row![
+                container(if hovered { text(ui::fmt_clock(m.ts)).size(11).color(FAINT) } else { text("").size(11) })
+                    .width(56)
+                    .align_x(alignment::Horizontal::Center)
+                    .padding(iced::Padding { top: 4.0, ..Default::default() }),
+                container(body).width(Length::Fill),
+                container(status).padding([2, 4]),
+            ]
+            .into()
+        } else {
+            row![
+                container(avatar(av, nick, &id, 40.0)).width(56).align_x(alignment::Horizontal::Center),
+                column![
+                    row![
+                        text(nick.to_string()).size(15).font(SEMIBOLD).color(if m.outgoing { ACCENT2 } else { TEXT }),
+                        text(ui::fmt_time(m.ts)).size(12).color(FAINT),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    body
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                container(status).padding([22, 4]),
+            ]
+            .into()
+        };
+
+        // ações ao passar o mouse
+        let mut actions = row![].spacing(2);
+        if hovered && !m.deleted {
+            if !m.body.is_empty() {
+                actions = actions.push(
+                    button(icon(&ICONS.copy, 15.0, MUTED))
+                        .padding(6)
+                        .style(btn_ghost)
+                        .on_press(Msg::CopyText(m.body.clone())),
+                );
+            }
+            if m.outgoing {
+                actions = actions.push(
+                    button(icon(&ICONS.trash, 15.0, BAD)).padding(6).style(btn_ghost).on_press(Msg::Delete(m.id)),
+                );
+            }
+        }
+        let actions = container(actions).style(move |_| container::Style {
+            background: hovered.then(|| CARD2.into()),
+            border: iced::Border { radius: 8.0.into(), width: if hovered { 1.0 } else { 0.0 }, color: LINE2 },
+            ..Default::default()
+        });
+
+        let content = container(row![line, container(actions).padding([0, 6])].align_y(Alignment::Start))
+            .padding(iced::Padding { top: if grouped { 2.0 } else { 12.0 }, bottom: 2.0, left: 6.0, right: 12.0 })
+            .width(Length::Fill)
+            .style(msg_hover(hovered));
+        mouse_area(content).on_enter(Msg::Hover(Some(m.id))).on_exit(Msg::Unhover(m.id)).into()
+    }
+
+    fn file_view<'a>(&'a self, m: &'a Message, file: &'a carillon_core::FileMeta) -> Element<'a, Msg> {
+        // imagem já disponível: mostra no chat
+        if is_image(&file.name)
+            && let Some(p) = &m.file_path
+            && let Some((h, w, hh)) = self.media.get(p)
+        {
+            let img = button(image(h.clone()).width(*w).height(*hh).border_radius(10.0))
+                .padding(0)
+                .style(|_, _| button::Style::default())
+                .on_press(Msg::OpenPath(PathBuf::from(p)));
+            let save = button(
+                row![icon(&ICONS.download, 14.0, MUTED), text("Salvar").size(12)]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            )
+            .padding([4, 8])
+            .style(btn_ghost)
+            .on_press(Msg::SaveFile(m.id));
+            return column![
+                img,
+                row![
+                    text(format!("{} · {}", file.name, ui::human_size(file.size))).size(12).color(FAINT),
+                    save
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+            ]
+            .spacing(4)
+            .into();
+        }
+        let ic = if is_image(&file.name) { &ICONS.image } else { &ICONS.file };
+        let action: Element<_> = if let Some((done, total)) = self.progress.get(&m.id) {
+            column![
+                progress_bar(0.0..=(*total as f32).max(1.0), *done as f32).girth(6).style(|_| progress_bar::Style {
+                    background: LINE2.into(),
+                    bar: ACCENT.into(),
+                    border: iced::border::rounded(3),
+                }),
+                text(format!("{} de {}", ui::human_size(*done), ui::human_size(*total))).size(11).color(MUTED),
+            ]
+            .spacing(4)
+            .width(140)
+            .into()
+        } else if m.outgoing {
+            match m.file_path.clone().map(PathBuf::from) {
+                Some(p) if p.exists() => button(text("Mostrar").size(13).font(MEDIUM))
+                    .padding([6, 12])
+                    .style(btn_secondary)
+                    .on_press(Msg::Reveal(p))
+                    .into(),
+                _ => text("enviado").size(12).color(FAINT).into(),
+            }
+        } else {
+            let saved = m
+                .file_path
+                .as_ref()
+                .filter(|p| std::path::Path::new(p).exists())
+                .map(PathBuf::from)
+                .filter(|p| self.node.as_ref().is_some_and(|n| p.starts_with(n.downloads_dir())));
+            match saved {
+                Some(p) => button(text("Abrir pasta").size(13).font(MEDIUM))
+                    .padding([6, 12])
+                    .style(btn_secondary)
+                    .on_press(Msg::Reveal(p))
+                    .into(),
+                None => {
+                    let online = self.online.contains(&m.peer);
+                    let b = button(
+                        row![icon(&ICONS.download, 15.0, ACCENT_INK), text("Baixar").size(13).font(SEMIBOLD)]
+                            .spacing(6)
+                            .align_y(Alignment::Center),
+                    )
+                    .padding([6, 12])
+                    .style(btn_primary)
+                    .on_press_maybe(online.then_some(Msg::SaveFile(m.id)));
+                    if online {
+                        b.into()
+                    } else {
+                        tooltip(
+                            b,
+                            container(text("Disponível quando o amigo estiver online").size(12))
+                                .padding([5, 9])
+                                .style(toast),
+                            tooltip::Position::Top,
+                        )
+                        .into()
+                    }
+                }
+            }
+        };
+        container(
+            row![
+                container(icon(ic, 22.0, ACCENT)).padding(10).style(panel(FILE_ICON_BG, 10.0)),
+                column![
+                    text(file.name.clone())
+                        .size(14)
+                        .font(MEDIUM)
+                        .color(ACCENT2)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                    text(ui::human_size(file.size)).size(12).color(FAINT)
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                action
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding(12)
+        .max_width(440)
+        .style(card)
+        .into()
+    }
+
+    // ---------- modais e avisos
+
+    fn modal_view<'a>(&'a self, m: &'a Modal) -> Element<'a, Msg> {
+        let inner: Element<_> = match m {
+            Modal::Onboarding(d) => self.profile_form(d, true),
+            Modal::Settings(d) => self.profile_form(d, false),
+            Modal::ConfirmRemove(id) => {
+                let nick = self.friend(id).map(|f| f.nick.clone()).unwrap_or_default();
+                container(
+                    column![
+                        text(format!("Desfazer amizade com {nick}?")).size(19).font(BOLD),
+                        text("Vocês param de se ver online e não podem mais trocar mensagens. O histórico continua no seu PC.")
+                            .size(14)
+                            .color(MUTED),
+                        row![
+                            space::horizontal(),
+                            button(text("Cancelar").size(14)).padding([9, 16]).style(btn_secondary).on_press(Msg::CloseModal),
+                            button(text("Desfazer amizade").size(14).font(SEMIBOLD))
+                                .padding([9, 16])
+                                .style(btn_danger)
+                                .on_press(Msg::Remove(*id)),
+                        ]
+                        .spacing(10),
+                    ]
+                    .spacing(14),
+                )
+                .padding(24)
+                .width(440)
+                .style(modal_card)
+                .into()
+            }
+        };
+        opaque(mouse_area(center(opaque(inner)).style(backdrop)).on_press(Msg::CloseModal))
+    }
+
+    fn profile_form<'a>(&'a self, d: &'a Draft, onboarding: bool) -> Element<'a, Msg> {
+        let id = self.node.as_ref().map(|n| n.id());
+        let av: Element<_> = match id {
+            Some(id) => avatar(d.avatar_handle.as_ref(), if d.nick.is_empty() { "?" } else { &d.nick }, &id, 84.0),
+            None => space().into(),
+        };
+        let pick = button(
+            text(if d.avatar_handle.is_some() { "Trocar foto" } else { "Escolher foto" }).size(13).font(MEDIUM),
+        )
+        .padding([7, 12])
+        .style(btn_secondary)
+        .on_press(Msg::PickAvatar);
+        let nick = text_input("Seu apelido", &d.nick)
+            .on_input(Msg::DraftNick)
+            .on_submit(Msg::SaveDraft)
+            .padding([11, 13])
+            .size(15)
+            .style(style::input);
+        let err: Element<_> = match &d.error {
+            Some(e) => text(e.clone()).size(13).color(BAD).into(),
+            None => space().into(),
+        };
+        let mut col = Column::new().spacing(16);
+        if onboarding {
+            col = col.push(
+                column![
+                    ui::logo(72.0),
+                    text("Bem-vindo ao Carillon").size(24).font(BOLD),
+                    text("Conversas, arquivos e (em breve) voz, direto entre PCs. Sem servidor central, sem conta, sem senha.")
+                        .size(14)
+                        .color(MUTED)
+                        .align_x(alignment::Horizontal::Center),
+                ]
+                .spacing(8)
+                .align_x(Alignment::Center),
+            );
+        } else {
+            col = col.push(
+                row![
+                    text("Configurações").size(20).font(BOLD),
+                    space::horizontal(),
+                    button(icon(&ICONS.x, 18.0, MUTED)).padding(6).style(btn_ghost).on_press(Msg::CloseModal)
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+        col = col.push(
+            row![
+                av,
+                column![
+                    text("COMO SEUS AMIGOS TE VEEM").size(11).font(SEMIBOLD).color(FAINT),
+                    nick,
+                    row![pick, text("PNG, JPG ou WebP. Recortamos no centro.").size(12).color(FAINT)]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                ]
+                .spacing(8)
+                .width(Length::Fill),
+            ]
+            .spacing(18)
+            .align_y(Alignment::Center),
+        );
+        if !onboarding {
+            col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
+            col = col.push(
+                row![
+                    column![
+                        text("Modo privado (sem relay)").size(15).font(SEMIBOLD),
+                        text("Nada passa por servidores de terceiros, nem para te encontrar. Só funciona com IPv6 dos dois lados, porta aberta ou na mesma rede. Vale depois de reiniciar o app.")
+                            .size(12)
+                            .color(MUTED),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    toggler(d.no_relay).on_toggle(Msg::DraftRelay).size(22),
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center),
+            );
+            col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
+            col = col.push(
+                column![
+                    text("SEU ID (NUNCA MUDA)").size(11).font(SEMIBOLD).color(FAINT),
+                    text(id.map(|i| i.to_string()).unwrap_or_default())
+                        .size(12)
+                        .color(MUTED)
+                        .wrapping(text::Wrapping::Glyph),
+                    row![
+                        button(text("Copiar código de amizade").size(13).font(MEDIUM))
+                            .padding([7, 12])
+                            .style(btn_secondary)
+                            .on_press(Msg::CopyCode),
+                        button(text("Abrir pasta de dados").size(13).font(MEDIUM))
+                            .padding([7, 12])
+                            .style(btn_secondary)
+                            .on_press_maybe(self.node.as_ref().map(|n| Msg::OpenPath(n.data_dir().to_path_buf()))),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(6),
+            );
+        }
+        col = col.push(err);
+        col = col.push(row![
+            space::horizontal(),
+            button(text(if onboarding { "Começar" } else { "Salvar" }).size(15).font(SEMIBOLD))
+                .padding([10, 22])
+                .style(btn_primary)
+                .on_press_maybe((!d.nick.trim().is_empty()).then_some(Msg::SaveDraft)),
+        ]);
+        container(col).padding(26).width(520).style(modal_card).into()
+    }
+
+    fn toasts_view(&self) -> Element<'_, Msg> {
+        let mut col = Column::new().spacing(8).align_x(Alignment::End);
+        for t in &self.toasts {
+            col = col.push(
+                container(
+                    row![
+                        icon(&ICONS.bell, 16.0, ACCENT),
+                        text(t.text.clone()).size(13),
+                        button(icon(&ICONS.x, 14.0, MUTED)).padding(4).style(btn_ghost).on_press(Msg::DismissToast(t.id)),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 12])
+                .max_width(420)
+                .style(toast),
+            );
+        }
+        container(col)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(alignment::Horizontal::Right)
+            .align_y(alignment::Vertical::Bottom)
+            .padding(iced::Padding { top: 0.0, right: 20.0, bottom: 86.0, left: 0.0 })
+            .into()
+    }
+}
+
+fn empty_state<'a>(title: &'a str, sub: &'a str, show_add: bool) -> Element<'a, Msg> {
+    let mut col = column![
+        ui::logo(110.0),
+        text(title).size(18).font(SEMIBOLD),
+        text(sub).size(14).color(MUTED),
+    ]
+    .spacing(10)
+    .align_x(Alignment::Center);
+    if show_add {
+        col = col.push(
+            button(text("Adicionar amigo").size(14).font(SEMIBOLD))
+                .padding([9, 16])
+                .style(btn_primary)
+                .on_press(Msg::Open(View::Friends(Tab::Add))),
+        );
+    }
+    center(col).into()
+}
+
+fn notify(title: &str, body: &str) {
+    let (title, body) = (title.to_string(), body.chars().take(200).collect::<String>());
+    std::thread::spawn(move || {
+        let _ = notify_rust::Notification::new().appname("Carillon").summary(&title).body(&body).show();
+    });
+}
+
+/// Com `anchor_bottom`, o deslocamento é contado de baixo: START = fim da conversa.
+fn to_bottom() -> Task<Msg> {
+    operation::snap_to(MSG_LOG, scrollable::RelativeOffset::START)
+}
