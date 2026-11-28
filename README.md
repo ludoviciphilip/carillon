@@ -10,7 +10,28 @@ tela e arquivos), 100% Rust, sem servidor central. Irmão do
 |---|---|---|
 | ![](docs/cargos.png) | ![](docs/conversa.png) | ![](docs/frase.png) |
 
-**Downloads:** veja [Releases](https://github.com/ludoviciphilip/carillon/releases).
+## Instalar
+
+| Sistema | Arquivo | |
+|---|---|---|
+| Windows 10/11 | [Carillon-Setup.exe](https://github.com/ludoviciphilip/carillon/releases/latest/download/Carillon-Setup.exe) | instala só para o usuário, sem administrador; atalhos e "iniciar com o Windows" opcional |
+| Linux (qualquer distro) | [Carillon-x86_64.AppImage](https://github.com/ludoviciphilip/carillon/releases/latest/download/Carillon-x86_64.AppImage) | `chmod +x` e rodar; se atualiza sozinho |
+| Ubuntu, Mint, Debian, Pop!_OS | `carillon_<versão>_amd64.deb` em [Releases](https://github.com/ludoviciphilip/carillon/releases/latest) | `sudo apt install ./carillon_*.deb` |
+| Arch, CachyOS, Manjaro | `carillon-bin-<versão>-1-x86_64.pkg.tar.zst` | `sudo pacman -U carillon-bin-*.pkg.tar.zst` |
+
+Também tem o `.exe` portátil (zip) e um `.tar.gz` com o binário. O binário Linux é
+compilado no Ubuntu 22.04 (glibc 2.35): roda em Ubuntu 22.04+, Mint 21+, Debian 12+,
+Fedora 36+ e derivados do Arch. Precisa de PipeWire e ALSA (presentes em qualquer
+desktop atual).
+
+Atualizações: o instalador do Windows e o AppImage se atualizam sozinhos (com
+assinatura conferida). Os pacotes `.deb`/Arch avisam da versão nova e se atualizam
+pelo gerenciador de pacotes.
+
+Bandeja: ao fechar a janela, o Carillon pergunta se fecha de vez ou fica na bandeja do
+sistema recebendo mensagens e chamadas (no Linux, via StatusNotifierItem: KDE, GNOME
+com extensão AppIndicator, Waybar, Quickshell...). Só uma cópia abre por vez: abrir de
+novo traz a janela da que já está rodando.
 
 ```
 crates/
@@ -18,6 +39,10 @@ crates/
   carillon-core/    rede P2P (iroh), protocolo, SQLite, arquivos
   carillon-voice/   voz: microfone/saída (cpal), Opus 100% Rust, RNNoise, mixagem
   carillon-screen/  tela: captura (portal+PipeWire / Windows.Graphics.Capture), H.264 (OpenH264)
+packaging/
+  windows/carillon.nsi   instalador (NSIS; makensis do Debian roda no Linux)
+  linux/Containerfile    Ubuntu 22.04 para o binário portátil (build-portable.sh)
+  linux/build.py         AppImage, .deb, pacote do Arch e .tar.gz
   carillon-probe/   fase 0: teste de conexão em linha de comando
 scripts/
   seed-demo.sh      cria amigos-robô e dados de exemplo

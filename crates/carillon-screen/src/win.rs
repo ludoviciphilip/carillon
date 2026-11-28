@@ -37,13 +37,15 @@ impl TryInto<windows_capture::settings::GraphicsCaptureItemType> for SendItem {
     }
 }
 
-type Flags = (Arc<parking_lot::Mutex<FrameFn>>, Arc<AtomicBool>, Arc<AtomicBool>);
+type Flags = (Arc<parking_lot::Mutex<FrameFn>>, Arc<AtomicBool>, Arc<AtomicBool>, u32);
 
 struct Handler {
     on_frame: Arc<parking_lot::Mutex<FrameFn>>,
     stop: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
     packed: Vec<u8>,
+    interval: std::time::Duration,
+    last: Option<std::time::Instant>,
 }
 
 impl GraphicsCaptureApiHandler for Handler {
@@ -51,8 +53,9 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = anyhow::Error;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        let (on_frame, stop, ended) = ctx.flags;
-        Ok(Handler { on_frame, stop, ended, packed: Vec::new() })
+        let (on_frame, stop, ended, fps) = ctx.flags;
+        let interval = std::time::Duration::from_micros(1_000_000 / fps.max(1) as u64);
+        Ok(Handler { on_frame, stop, ended, packed: Vec::new(), interval, last: None })
     }
 
     fn on_frame_arrived(&mut self, frame: &mut Frame, control: InternalCaptureControl) -> Result<(), Self::Error> {
@@ -60,6 +63,12 @@ impl GraphicsCaptureApiHandler for Handler {
             control.stop();
             return Ok(());
         }
+        // o Windows entrega quadros na taxa do monitor (144 Hz...): copiar cada um da
+        // placa de vídeo trava o PC. Só copia no ritmo que vamos transmitir.
+        if self.last.is_some_and(|t| t.elapsed() + std::time::Duration::from_millis(2) < self.interval) {
+            return Ok(());
+        }
+        self.last = Some(std::time::Instant::now());
         let mut buf = frame.buffer().map_err(|e| anyhow!("{e:?}"))?;
         let (w, h) = (buf.width() as usize, buf.height() as usize);
         let stride = buf.row_pitch() as usize;
@@ -81,7 +90,7 @@ impl GraphicsCaptureApiHandler for Handler {
     }
 }
 
-pub fn capture(on_frame: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) -> Result<()> {
+pub fn capture(fps: u32, on_frame: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) -> Result<()> {
     let (tx, rx) = std::sync::mpsc::channel::<Result<()>>();
     thread::Builder::new().name("carillon-captura".into()).spawn(move || {
         let item = match GraphicsCapturePicker::pick_item() {
@@ -95,12 +104,13 @@ pub fn capture(on_frame: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>)
                 return;
             }
         };
-        let flags: Flags = (Arc::new(parking_lot::Mutex::new(on_frame)), stop.clone(), ended.clone());
+        let flags: Flags = (Arc::new(parking_lot::Mutex::new(on_frame)), stop.clone(), ended.clone(), fps);
         let settings = Settings::new(
             SendItem(item),
-            CursorCaptureSettings::WithCursor,
+            CursorCaptureSettings::Default,
             DrawBorderSettings::Default,
             SecondaryWindowSettings::Default,
+            // Custom(..) e WithCursor falham em Windows 10 antigos: o filtro de ritmo é nosso
             MinimumUpdateIntervalSettings::Default,
             DirtyRegionSettings::Default,
             ColorFormat::Bgra8,

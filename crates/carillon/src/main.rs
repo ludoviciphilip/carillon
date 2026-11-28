@@ -6,7 +6,9 @@ mod guild_ui;
 mod style;
 mod ui;
 mod update;
+mod autostart;
 mod screen_ui;
+mod tray;
 mod voice_ui;
 
 use std::{
@@ -43,30 +45,43 @@ pub fn main() -> iced::Result {
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .init();
     }
-    let icon = window::icon::from_file_data(include_bytes!("../assets/icon-256.png"), None).ok();
-    iced::application(App::boot, App::update, App::view)
-        .title(App::title)
-        .theme(style::theme())
+    // uma instância só: a segunda chama a primeira para a frente e sai
+    let data_dir = carillon_core::Config::from_env().data_dir;
+    match tray::single_instance(&data_dir) {
+        Ok(Some(i)) => {
+            let _ = INSTANCE.set(i);
+        }
+        Ok(None) => return Ok(()),
+        Err(e) => eprintln!("trava de instância: {e}"),
+    }
+    iced::daemon(App::boot, App::update, App::view_window)
+        .title(|s: &App, _| s.title())
+        .theme(|_: &App, _| style::theme())
         .subscription(App::subscription)
         .font(include_bytes!("../assets/fonts/Inter-Regular.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/Inter-Medium.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/Inter-SemiBold.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/Inter-Bold.ttf").as_slice())
         .default_font(ui::INTER)
-        .exit_on_close_request(false)
-        .window(window::Settings {
-            size: Size::new(1180.0, 760.0),
-            min_size: Some(Size::new(880.0, 560.0)),
-            icon,
-            #[cfg(target_os = "linux")]
-            platform_specific: window::settings::PlatformSpecific {
-                application_id: "carillon".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
         .run()
 }
+
+static INSTANCE: std::sync::OnceLock<tray::Instance> = std::sync::OnceLock::new();
+
+fn main_window() -> window::Settings {
+    window::Settings {
+        size: Size::new(1180.0, 760.0),
+        min_size: Some(Size::new(880.0, 560.0)),
+        icon: window::icon::from_file_data(include_bytes!("../assets/icon-256.png"), None).ok(),
+        exit_on_close_request: false,
+        #[cfg(target_os = "linux")]
+        platform_specific: window::settings::PlatformSpecific { application_id: "carillon".into(), ..Default::default() },
+        ..Default::default()
+    }
+}
+
+/// O que fazer ao fechar a janela (configuração `close.action`).
+const CLOSE_OPTS: [&str; 3] = ["Perguntar", "Minimizar para a bandeja", "Fechar o Carillon"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -92,6 +107,8 @@ struct Draft {
     error: Option<String>,
     voice_in: String,
     voice_out: String,
+    close_action: String,
+    autostart: bool,
     noise: bool,
     ins: Vec<String>,
     outs: Vec<String>,
@@ -117,6 +134,13 @@ enum Msg {
     Node(Event),
     Tick,
     Window(window::Event),
+    WindowClosed(window::Id),
+    Tray(tray::TrayEvent),
+    /// Resposta do "fechar ou minimizar?": true = bandeja.
+    CloseChoice(bool),
+    CloseRemember(bool),
+    DraftClose(String),
+    DraftAutostart(bool),
     Shot(window::Screenshot),
 
     Open(View),
@@ -240,11 +264,16 @@ enum Modal {
     Account(Box<account::AccountFlow>),
     ConfirmRemove(EndpointId),
     Guild(guild_ui::GModal),
+    CloseAsk { remember: bool },
 }
 
 #[derive(Default)]
 struct App {
     node: Option<Node>,
+    /// Janela principal (None = escondido na bandeja).
+    pub(crate) window: Option<window::Id>,
+    /// O sistema tem bandeja (dá para minimizar para lá).
+    tray: bool,
     boot_error: Option<String>,
     relay: Option<bool>,
     me_nick: String,
@@ -310,8 +339,17 @@ fn node_worker() -> impl iced::futures::Stream<Item = Msg> {
 
 impl App {
     fn boot() -> (Self, Task<Msg>) {
-        let app = App { focused: true, ..Default::default() };
+        let mut app = App { focused: true, ..Default::default() };
+        autostart::sync_version();
         let mut tasks = vec![];
+        app.tray = tray::start();
+        // `--minimized` (início com o sistema): fica só na bandeja
+        let hidden = app.tray && std::env::args().any(|a| a == "--minimized");
+        if !hidden {
+            let (id, open) = window::open(main_window());
+            app.window = Some(id);
+            tasks.push(open.discard());
+        }
         // Captura automática de tela (para testes e documentação).
         if std::env::var("CARILLON_SCREENSHOT").is_ok() {
             let delay: u64 = std::env::var("CARILLON_SCREENSHOT_DELAY")
@@ -326,6 +364,50 @@ impl App {
             );
         }
         (app, Task::batch(tasks))
+    }
+
+    fn view_window(&self, _id: window::Id) -> Element<'_, Msg> {
+        self.view()
+    }
+
+    /// Mostra a janela (reabre se estava na bandeja).
+    pub(crate) fn show_window(&mut self) -> Task<Msg> {
+        match self.window {
+            Some(id) => Task::batch([window::minimize(id, false), window::gain_focus(id)]),
+            None => {
+                let (id, open) = window::open(main_window());
+                self.window = Some(id);
+                open.discard()
+            }
+        }
+    }
+
+    /// Fecha a janela e continua rodando na bandeja.
+    fn hide_to_tray(&mut self) -> Task<Msg> {
+        self.modal = None;
+        self.sc.fullscreen = false;
+        let Some(id) = self.window.take() else { return Task::none() };
+        if let Some(n) = &self.node
+            && !n.flag("tray.told", false)
+        {
+            let _ = n.set_flag("tray.told", true);
+            notify("Carillon", "O Carillon continua aberto na bandeja do sistema. Para sair de vez, use \"Sair\" no ícone.");
+        }
+        window::close(id)
+    }
+
+    fn close_requested(&mut self) -> Task<Msg> {
+        if !self.tray {
+            return self.quit();
+        }
+        match self.node.as_ref().and_then(|n| n.setting("close.action")).as_deref() {
+            Some("tray") => self.hide_to_tray(),
+            Some("quit") => self.quit(),
+            _ => {
+                self.modal = Some(Modal::CloseAsk { remember: false });
+                Task::none()
+            }
+        }
     }
 
     fn title(&self) -> String {
@@ -354,6 +436,8 @@ impl App {
             } else {
                 Subscription::none()
             },
+            tray::subscription().map(Msg::Tray),
+            window::close_events().map(Msg::WindowClosed),
             iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Window(
                     w @ (window::Event::Focused
@@ -533,6 +617,13 @@ impl App {
             avatar_handle: self.me_avatar.clone(),
             no_relay: self.node.as_ref().is_some_and(|n| n.no_relay()),
             error: None,
+            autostart: autostart::enabled(),
+            close_action: match self.node.as_ref().and_then(|n| n.setting("close.action")).as_deref() {
+                Some("tray") => CLOSE_OPTS[1],
+                Some("quit") => CLOSE_OPTS[2],
+                _ => CLOSE_OPTS[0],
+            }
+            .to_string(),
             voice_in: self.node.as_ref().and_then(|n| n.setting("voice.in")).filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_DEV.into()),
             voice_out: self.node.as_ref().and_then(|n| n.setting("voice.out")).filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_DEV.into()),
             noise: self.node.as_ref().is_none_or(|n| n.flag("voice.noise", true)),
@@ -651,7 +742,7 @@ impl App {
                     Ok(Some(m)) => {
                         let auto = self.node.as_ref().is_some_and(|n| n.flag("auto_update", true));
                         self.upd = Some(update::State::Available(m));
-                        if auto || manual {
+                        if (auto || manual) && !update::packaged() {
                             return self.update(Msg::UpdInstall);
                         }
                     }
@@ -666,6 +757,10 @@ impl App {
                 Task::none()
             }
             Msg::UpdInstall => {
+                if update::packaged() {
+                    let _ = opener::open(update::RELEASES_PAGE);
+                    return Task::none();
+                }
                 let (Some(update::State::Available(m)), Some(n)) = (self.upd.clone(), self.node.as_ref()) else {
                     return Task::none();
                 };
@@ -696,6 +791,42 @@ impl App {
             Msg::UpdRestart => self.relaunch(),
             Msg::G(m) => self.update_guild(m),
             Msg::V(m) => self.update_voice(m),
+            Msg::Tray(tray::TrayEvent::Open) => self.show_window(),
+            Msg::Tray(tray::TrayEvent::Quit) => self.quit(),
+            Msg::WindowClosed(id) => {
+                if self.window == Some(id) {
+                    self.window = None;
+                    self.sc.fullscreen = false;
+                }
+                Task::none()
+            }
+            Msg::CloseRemember(v) => {
+                if let Some(Modal::CloseAsk { remember }) = &mut self.modal {
+                    *remember = v;
+                }
+                Task::none()
+            }
+            Msg::CloseChoice(to_tray) => {
+                if let Some(Modal::CloseAsk { remember: true }) = self.modal
+                    && let Some(n) = &self.node
+                {
+                    let _ = n.set_setting("close.action", Some(if to_tray { "tray" } else { "quit" }));
+                }
+                self.modal = None;
+                if to_tray { self.hide_to_tray() } else { self.quit() }
+            }
+            Msg::DraftAutostart(v) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.autostart = v;
+                }
+                Task::none()
+            }
+            Msg::DraftClose(v) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.close_action = v;
+                }
+                Task::none()
+            }
             Msg::S(m) => self.update_screen(m),
             Msg::DraftVoiceIn(v) => {
                 if let Some(Modal::Settings(d)) = &mut self.modal {
@@ -761,7 +892,7 @@ impl App {
                         self.dragging = false;
                         return self.update(Msg::Picked(vec![p]));
                     }
-                    window::Event::CloseRequested => return self.quit(),
+                    window::Event::CloseRequested => return self.close_requested(),
                     _ => {}
                 }
                 Task::none()
@@ -1213,6 +1344,18 @@ impl App {
                     d.error = Some(format!("{e:#}"));
                     return Task::none();
                 }
+                let close = match d.close_action.as_str() {
+                    x if x == CLOSE_OPTS[1] => Some("tray"),
+                    x if x == CLOSE_OPTS[2] => Some("quit"),
+                    _ => None,
+                };
+                let _ = n.set_setting("close.action", close);
+                if d.autostart != autostart::enabled()
+                    && let Err(e) = autostart::set(d.autostart)
+                {
+                    d.error = Some(format!("Iniciar com o sistema: {e}"));
+                    return Task::none();
+                }
                 let dev = |s: &str| (s != DEFAULT_DEV).then(|| s.to_string());
                 let _ = n.set_setting("voice.in", dev(&d.voice_in).as_deref());
                 let _ = n.set_setting("voice.out", dev(&d.voice_out).as_deref());
@@ -1583,8 +1726,12 @@ impl App {
         let (title, sub, action): (String, String, Option<(&str, Msg)>) = match self.upd.as_ref()? {
             update::State::Available(m) => (
                 format!("Carillon {} disponível", m.version),
-                format!("Você está na {}", update::CURRENT),
-                Some(("Atualizar", Msg::UpdInstall)),
+                if update::packaged() {
+                    format!("Você está na {}. Atualize pelo gerenciador de pacotes.", update::CURRENT)
+                } else {
+                    format!("Você está na {}", update::CURRENT)
+                },
+                Some((if update::packaged() { "Ver" } else { "Atualizar" }, Msg::UpdInstall)),
             ),
             update::State::Downloading { version, done, total } => (
                 format!("Baixando Carillon {version}"),
@@ -2275,6 +2422,29 @@ impl App {
             },
             Modal::Settings(d) => self.profile_form(d, false),
             Modal::Guild(g) => self.guild_modal_view(g),
+            Modal::CloseAsk { remember } => container(
+                column![
+                    row![ui::logo(40.0), text("Fechar o Carillon?").size(19).font(BOLD)].spacing(12).align_y(Alignment::Center),
+                    text("Minimizado na bandeja do sistema, ele continua recebendo mensagens e chamadas. Fechado, seus amigos veem você offline.")
+                        .size(14)
+                        .color(MUTED),
+                    iced::widget::checkbox(*remember).label("Lembrar minha escolha (dá para mudar nas Configurações)").on_toggle(Msg::CloseRemember).size(16).text_size(13),
+                    row![
+                        space::horizontal(),
+                        button(text("Fechar o Carillon").size(14)).padding([9, 16]).style(btn_secondary).on_press(Msg::CloseChoice(false)),
+                        button(text("Minimizar para a bandeja").size(14).font(SEMIBOLD))
+                            .padding([9, 16])
+                            .style(btn_primary)
+                            .on_press(Msg::CloseChoice(true)),
+                    ]
+                    .spacing(10),
+                ]
+                .spacing(16),
+            )
+            .padding(24)
+            .width(500)
+            .style(modal_card)
+            .into(),
             Modal::ConfirmRemove(id) => {
                 let nick = self.friend(id).map(|f| f.nick.clone()).unwrap_or_default();
                 container(
@@ -2406,6 +2576,37 @@ impl App {
                 .spacing(6),
             );
             col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
+            if self.tray {
+                col = col.push(
+                    row![
+                        column![
+                            text("Ao fechar a janela").size(15).font(SEMIBOLD),
+                            text("Na bandeja, o Carillon continua recebendo mensagens e chamadas.").size(12).color(MUTED),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        iced::widget::pick_list(CLOSE_OPTS.map(String::from).to_vec(), Some(d.close_action.clone()), Msg::DraftClose)
+                            .text_size(13)
+                            .padding([7, 10]),
+                    ]
+                    .spacing(16)
+                    .align_y(Alignment::Center),
+                );
+                col = col.push(
+                    row![
+                        column![
+                            text("Iniciar com o sistema").size(15).font(SEMIBOLD),
+                            text("Abre escondido na bandeja quando você liga o computador.").size(12).color(MUTED),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        toggler(d.autostart).on_toggle(Msg::DraftAutostart).size(22),
+                    ]
+                    .spacing(16)
+                    .align_y(Alignment::Center),
+                );
+                col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
+            }
             col = col.push(self.voice_settings(d));
             col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
             col = col.push(self.updates_view());

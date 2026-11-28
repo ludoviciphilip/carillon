@@ -30,7 +30,8 @@ pub fn downscale_rgb(f: &RawFrame<'_>, dw: usize, dh: usize, out: &mut Vec<u8>) 
         Order::Bgra => (2, 0),
         Order::Rgba => (0, 2),
     };
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 6);
+    // metade dos núcleos (até 4): sobra CPU para a interface, o jogo e a voz
+    let threads = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2) / 2).clamp(1, 4);
     let rows_per = dh.div_ceil(threads);
     std::thread::scope(|s| {
         for (ci, chunk) in out.chunks_mut(rows_per * dw * 3).enumerate() {

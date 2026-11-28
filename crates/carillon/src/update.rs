@@ -42,6 +42,27 @@ pub fn enabled() -> bool {
     url().is_some()
 }
 
+/// Qual arquivo do manifesto serve para esta instalação. O AppImage se troca
+/// inteiro (`linux-x86_64-appimage`); o resto, só o executável.
+pub fn asset_key() -> String {
+    if std::env::var_os("APPIMAGE").is_some() {
+        format!("{}-appimage", release::platform())
+    } else {
+        release::platform()
+    }
+}
+
+/// Instalado pelo gerenciador de pacotes (.deb, Arch...): não se troca sozinho,
+/// só avisa (o sistema atualiza).
+pub fn packaged() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var_os("APPIMAGE").is_none()
+        && exe().is_some_and(|p| p.starts_with("/usr/") || p.starts_with("/opt/"))
+}
+
+/// Página das versões (para quem instalou por pacote).
+pub const RELEASES_PAGE: &str = "https://github.com/ludoviciphilip/carillon/releases/latest";
+
 #[derive(Debug, Clone)]
 pub enum State {
     Checking,
@@ -86,7 +107,7 @@ pub async fn check() -> Result<Option<Manifest>> {
     let json = get(&c, &url).await.context("não consegui falar com o servidor de atualizações")?;
     let sig = get(&c, &format!("{url}.sig")).await?;
     let m = release::verify(&json, &String::from_utf8_lossy(&sig))?;
-    if !release::newer(&m.version, CURRENT) || !m.assets.contains_key(&release::platform()) {
+    if !release::newer(&m.version, CURRENT) || (!packaged() && !m.assets.contains_key(&asset_key())) {
         return Ok(None);
     }
     Ok(Some(m))
@@ -105,7 +126,10 @@ async fn install_inner(
     work_dir: &std::path::Path,
     out: &mut iced::futures::channel::mpsc::Sender<Progress>,
 ) -> Result<()> {
-    let asset = m.assets.get(&release::platform()).context("sem binário para este sistema")?.clone();
+    if packaged() {
+        bail!("instalado pelo gerenciador de pacotes: atualize por ele");
+    }
+    let asset = m.assets.get(&asset_key()).context("sem binário para este sistema")?.clone();
     let data = if let Some(path) = asset.url.strip_prefix("file://") {
         tokio::fs::read(path).await?
     } else {

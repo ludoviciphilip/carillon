@@ -317,6 +317,7 @@ impl App {
         let Some(n) = self.node.clone() else { return Task::none() };
         match e {
             Event::Voice => {
+                let mut show = false;
                 self.apply_volumes();
                 let before: Vec<EndpointId> = self.vc.ringing.iter().map(|(u, _)| *u).collect();
                 self.vc.ringing = n.voice_ringing();
@@ -324,6 +325,7 @@ impl App {
                     if !before.contains(u) {
                         let nick = self.friend(u).map(|f| f.nick.clone()).unwrap_or_default();
                         crate::notify("Carillon", &format!("{nick} está te ligando"));
+                        show = true;
                         self.vc.last_chime = None;
                     }
                 }
@@ -345,6 +347,10 @@ impl App {
                 // a sala sumiu (expulso, canal apagado)
                 if n.voice_state().room.is_none() && self.vc.engine.is_some() {
                     self.stop_engine();
+                }
+                // chamada chegando com o app na bandeja: abre a janela
+                if show && self.window.is_none() {
+                    return self.show_window();
                 }
             }
             Event::CallDeclined { user } => {

@@ -85,28 +85,30 @@ impl Drop for Capture {
 
 /// Começa a capturar. Com [`Source::System`] mostra o seletor do sistema e bloqueia
 /// até a pessoa escolher (chame fora da thread da interface). Cancelar = erro "cancelado".
-pub fn capture(source: Source, on_frame: FrameFn) -> Result<Capture> {
+/// `max_fps`: o capturador nem copia quadros além disso (no Windows, cada cópia da
+/// placa de vídeo para a memória custa caro, e o monitor pode estar a 144 Hz).
+pub fn capture(source: Source, max_fps: u32, on_frame: FrameFn) -> Result<Capture> {
     let stop = Arc::new(AtomicBool::new(false));
     let ended = Arc::new(AtomicBool::new(false));
     match source {
         Source::TestPattern { width, height } => test_pattern(width as usize, height as usize, on_frame, stop.clone(), ended.clone()),
-        Source::System => system(on_frame, stop.clone(), ended.clone())?,
+        Source::System => system(max_fps.max(1), on_frame, stop.clone(), ended.clone())?,
     }
     Ok(Capture { stop, ended })
 }
 
 #[cfg(target_os = "linux")]
-fn system(f: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) -> Result<()> {
-    linux::capture(f, stop, ended)
+fn system(fps: u32, f: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) -> Result<()> {
+    linux::capture(fps, f, stop, ended)
 }
 
 #[cfg(windows)]
-fn system(f: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) -> Result<()> {
-    win::capture(f, stop, ended)
+fn system(fps: u32, f: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) -> Result<()> {
+    win::capture(fps, f, stop, ended)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn system(_: FrameFn, _: Arc<AtomicBool>, _: Arc<AtomicBool>) -> Result<()> {
+fn system(_: u32, _: FrameFn, _: Arc<AtomicBool>, _: Arc<AtomicBool>) -> Result<()> {
     Err(anyhow::anyhow!("compartilhar a tela ainda não funciona neste sistema"))
 }
 
@@ -284,7 +286,7 @@ impl Sharer {
             *sh2.slot.lock() = Some(yuv);
             sh2.cv.notify_one();
         });
-        let cap = capture(source, on_frame)?;
+        let cap = capture(source, q.fps, on_frame)?;
         let sh3 = sh.clone();
         thread::Builder::new().name("carillon-tela".into()).spawn(move || encode_loop(sh3, q, out))?;
         Ok(Sharer { cap, sh })
@@ -326,6 +328,7 @@ fn new_encoder(q: Quality, bitrate: u32) -> Result<Encoder> {
         .usage_type(UsageType::ScreenContentRealTime)
         .rate_control_mode(RateControlMode::Bitrate)
         .complexity(Complexity::Low)
+        .num_threads(2)
         .skip_frames(true)
         .adaptive_quantization(false)
         .background_detection(false);

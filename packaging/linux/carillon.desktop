@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Carillon
+GenericName=Chat, voz e tela P2P
+Comment=Conversas, chamadas de voz, compartilhamento de tela e arquivos direto de PC para PC
+Exec=carillon %U
+Icon=carillon
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=chat;voz;voice;p2p;discord;tela;screen;
+StartupWMClass=carillon

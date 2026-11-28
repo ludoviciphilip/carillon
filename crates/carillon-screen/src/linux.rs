@@ -43,7 +43,7 @@ async fn portal() -> Result<(OwnedFd, u32, ashpd::desktop::Session<Screencast>)>
     Ok((fd, node, session))
 }
 
-pub fn capture(on_frame: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) -> Result<()> {
+pub fn capture(fps: u32, on_frame: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) -> Result<()> {
     let (tx, rx) = std::sync::mpsc::channel::<Result<()>>();
     thread::Builder::new().name("carillon-captura".into()).spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -61,7 +61,7 @@ pub fn capture(on_frame: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>)
             }
         };
         let _ = tx.send(Ok(()));
-        if let Err(e) = run_pipewire(fd, node, on_frame, stop, ended.clone()) {
+        if let Err(e) = run_pipewire(fd, node, fps, on_frame, stop, ended.clone()) {
             tracing::warn!("captura PipeWire: {e:#}");
         }
         ended.store(true, Ordering::Relaxed);
@@ -76,7 +76,7 @@ struct Ud {
     ended: Arc<AtomicBool>,
 }
 
-fn run_pipewire(fd: OwnedFd, node: u32, on_frame: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) -> Result<()> {
+fn run_pipewire(fd: OwnedFd, node: u32, fps: u32, on_frame: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&mainloop, None)?;
@@ -152,9 +152,9 @@ fn run_pipewire(fd: OwnedFd, node: u32, on_frame: FrameFn, stop: Arc<AtomicBool>
             Choice,
             Range,
             Fraction,
-            pw::spa::utils::Fraction { num: 60, denom: 1 },
+            pw::spa::utils::Fraction { num: fps, denom: 1 },
             pw::spa::utils::Fraction { num: 0, denom: 1 },
-            pw::spa::utils::Fraction { num: 240, denom: 1 }
+            pw::spa::utils::Fraction { num: fps.max(1), denom: 1 }
         ),
     );
     let values: Vec<u8> =

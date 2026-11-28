@@ -18,6 +18,7 @@ use iroh::SecretKey;
 const ASSETS: &[(&str, &str)] = &[
     ("windows-x86_64", "carillon-windows-x86_64.exe"),
     ("linux-x86_64", "carillon-linux-x86_64"),
+    ("linux-x86_64-appimage", "Carillon-x86_64.AppImage"),
 ];
 
 fn key_path() -> PathBuf {
