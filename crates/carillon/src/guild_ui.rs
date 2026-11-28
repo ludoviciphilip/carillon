@@ -1,0 +1,1883 @@
+//! Guildas na interface: barra de guildas, canais, conversa do canal, lista de
+//! membros, convites, configurações (cargos, membros, banimentos, registro).
+
+use std::{path::PathBuf, sync::Arc, time::Instant};
+
+use carillon_core::{
+    EndpointId, MsgId,
+    guild::{self, ChannelId, GuildId, GuildMsg, GuildState, InviteId, RoleId, perm},
+    is_image,
+};
+use iced::{
+    Alignment, Color, Element, Length, Task, alignment,
+    widget::{
+        Column, button, column, container, image, mouse_area, operation, row, scrollable, space, stack, text,
+        text_input, toggler, tooltip,
+    },
+};
+
+use crate::{
+    App, COMPOSER, MSG_LOG, Modal, Msg, View,
+    style::*,
+    to_bottom,
+    ui::{self, BOLD, ICONS, MEDIUM, SEMIBOLD, avatar, avatar_presence, icon},
+};
+
+const GUILD_INPUT: &str = "guild-input";
+
+// ------------------------------------------------------------------ tipos
+
+pub struct GuildAdd {
+    pub name: String,
+    pub code: String,
+    pub error: Option<String>,
+    pub joining: bool,
+}
+
+pub struct ChannelForm {
+    pub guild: GuildId,
+    pub id: Option<ChannelId>,
+    pub name: String,
+    pub topic: String,
+    pub voice: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct RoleForm {
+    pub id: Option<RoleId>,
+    pub name: String,
+    pub color: u32,
+    pub perms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum STab {
+    Overview,
+    Roles,
+    Members,
+    Invites,
+    Bans,
+    Audit,
+}
+
+pub struct Settings {
+    pub guild: GuildId,
+    pub tab: STab,
+    pub name: String,
+    pub icon: Option<Vec<u8>>,
+    pub icon_handle: Option<image::Handle>,
+    pub role: Option<RoleForm>,
+    pub msg: Option<Result<String, String>>,
+}
+
+pub struct MemberForm {
+    pub guild: GuildId,
+    pub user: EndpointId,
+    pub reason: String,
+    pub purge: bool,
+    /// Some(false) = confirmando expulsão, Some(true) = banimento.
+    pub confirm: Option<bool>,
+    pub error: Option<String>,
+}
+
+pub enum GModal {
+    Add(GuildAdd),
+    Invite { guild: GuildId, code: Option<String>, secs: Option<u64>, error: Option<String> },
+    Channel(ChannelForm),
+    Settings(Box<Settings>),
+    Member(MemberForm),
+    Confirm { guild: GuildId, dissolve: bool },
+}
+
+#[derive(Debug, Clone)]
+pub enum GMsg {
+    OpenAdd,
+    AddName(String),
+    AddCode(String),
+    PasteInvite,
+    PastedInvite(Option<String>),
+    Create,
+    Join,
+    Select(GuildId),
+    Menu,
+    Invite(GuildId),
+    InviteFor(Option<u64>),
+    Copy(String),
+    NewChannel(GuildId, bool),
+    EditChannel(GuildId, ChannelId),
+    ChName(String),
+    ChTopic(String),
+    ChSave,
+    ChDelete,
+    Settings(GuildId, STab),
+    Tab(STab),
+    GName(String),
+    GIconPick,
+    GIconPicked(Option<PathBuf>),
+    GSaveMeta,
+    RoleSel(Option<RoleId>),
+    RoleNew,
+    RoleName(String),
+    RoleColor(u32),
+    RolePerm(u64, bool),
+    RoleSave,
+    RoleDelete(RoleId),
+    RoleMove(RoleId, bool),
+    Member(GuildId, EndpointId),
+    MemberRole(RoleId, bool),
+    Reason(String),
+    Purge(bool),
+    Ask(Option<bool>),
+    Confirm,
+    Unban(GuildId, EndpointId),
+    RevokeInvite(GuildId, InviteId),
+    Leave(GuildId, bool),
+    ConfirmLeave,
+    ToggleMembers,
+    Edit(MsgId),
+}
+
+/// Paleta de cores de cargos (estilo Discord, ajustada ao tema).
+const COLORS: &[u32] = &[
+    0, 0x5fd39a, 0x4fb6e8, 0x8b7cf6, 0xe879c6, 0xf0a84a, 0xff6f6f, 0xe8c15a, 0x2ec4b6, 0x9b91a6,
+];
+
+fn rgb(c: u32) -> Color {
+    Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+fn hash_key(b: &[u8]) -> usize {
+    b.len() ^ b.iter().take(64).fold(0usize, |a, x| a.wrapping_mul(31) + *x as usize)
+}
+
+fn err(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
+// ------------------------------------------------------------------ estado
+
+impl App {
+    pub(crate) fn state(&self, g: &GuildId) -> Option<&Arc<GuildState>> {
+        self.guilds.iter().find(|s| s.id == *g)
+    }
+
+    fn me(&self) -> Option<EndpointId> {
+        self.node.as_ref().and_then(|n| n.user_id())
+    }
+
+    pub(crate) fn reload_guilds(&mut self) {
+        let Some(n) = &self.node else { return };
+        self.guilds = n.guilds();
+        self.gunread.clear();
+        for s in &self.guilds {
+            self.gunread.insert(s.id, n.guild_unread(&s.id));
+            if s.icon.is_empty() {
+                self.icons.remove(&s.id);
+            } else if self.icons.get(&s.id).is_none_or(|(k, _)| *k != hash_key(&s.icon)) {
+                self.icons.insert(s.id, (hash_key(&s.icon), image::Handle::from_bytes(s.icon.clone())));
+            }
+            for m in s.members.values() {
+                if !m.avatar.is_empty() && self.mavatars.get(&m.user).is_none_or(|(k, _)| *k != hash_key(&m.avatar)) {
+                    self.mavatars.insert(m.user, (hash_key(&m.avatar), image::Handle::from_bytes(m.avatar.clone())));
+                }
+            }
+        }
+        // a guilda/canal aberto sumiu?
+        if let Some(View::Channel(g, ch)) = self.view {
+            let fix = match self.state(&g) {
+                None => Some(None),
+                Some(s) if !s.channels.iter().any(|c| c.id == ch && !c.voice) => Some(s.text_channels().next().map(|c| c.id)),
+                _ => None,
+            };
+            match fix {
+                Some(None) => {
+                    self.view = Some(View::Friends(crate::Tab::Online));
+                    self.guild_menu = false;
+                }
+                Some(Some(c)) => {
+                    self.view = Some(View::Channel(g, c));
+                    self.reload_gmessages();
+                }
+                None => {}
+            }
+        }
+    }
+
+    pub(crate) fn reload_gmessages(&mut self) {
+        let (Some(n), Some(View::Channel(g, ch))) = (&self.node, self.view) else { return };
+        self.gmessages = n.guild_messages(&g, &ch, 400).into_iter().filter(|m| !m.deleted).collect();
+        let paths: Vec<String> = self
+            .gmessages
+            .iter()
+            .filter(|m| m.file.as_ref().is_some_and(|f| is_image(&f.name)))
+            .filter_map(|m| m.file_path.clone())
+            .collect();
+        for p in paths {
+            if !self.media.contains_key(&p)
+                && let Ok((w, h)) = ::image::image_dimensions(&p)
+            {
+                let s = (420.0 / w as f32).min(320.0 / h as f32).min(1.0);
+                self.media.insert(p.clone(), (image::Handle::from_path(&p), w as f32 * s, h as f32 * s));
+            }
+        }
+    }
+
+    /// Ao abrir um canal.
+    pub(crate) fn opened_channel(&mut self, g: GuildId, ch: ChannelId) -> Task<Msg> {
+        if let Some(n) = &self.node {
+            n.mark_channel_read(&g, &ch);
+            self.gunread.insert(g, n.guild_unread(&g));
+        }
+        self.last_channel.insert(g, ch);
+        self.guild_menu = false;
+        self.editing = None;
+        self.composer.clear();
+        self.reload_gmessages();
+        Task::batch([operation::focus(COMPOSER), to_bottom()])
+    }
+
+    fn first_channel(&self, g: &GuildId) -> Option<ChannelId> {
+        let s = self.state(g)?;
+        self.last_channel
+            .get(g)
+            .filter(|c| s.channels.iter().any(|x| x.id == **c))
+            .copied()
+            .or_else(|| s.text_channels().next().map(|c| c.id))
+    }
+
+    /// Visões de teste (`CARILLON_START_VIEW=guild…`).
+    pub(crate) fn guild_start_view(&mut self, v: &str) -> Option<Task<Msg>> {
+        let g = self.guilds.first()?.id;
+        let ch = self.first_channel(&g)?;
+        let open = self.open_view(View::Channel(g, ch));
+        match v {
+            "guild" => {}
+            "guild-menu" => self.guild_menu = true,
+            "guild-add" => self.modal = Some(Modal::Guild(GModal::Add(GuildAdd { name: String::new(), code: String::new(), error: None, joining: false }))),
+            "guild-invite" => return Some(Task::batch([open, self.update_guild(GMsg::Invite(g))])),
+            "guild-roles" => {
+                let t = self.update_guild(GMsg::Settings(g, STab::Roles));
+                let r = self.state(&g).and_then(|s| s.roles.first().map(|r| r.id));
+                let t2 = self.update_guild(GMsg::RoleSel(r));
+                return Some(Task::batch([open, t, t2]));
+            }
+            "guild-members" => return Some(Task::batch([open, self.update_guild(GMsg::Settings(g, STab::Members))])),
+            "guild-audit" => return Some(Task::batch([open, self.update_guild(GMsg::Settings(g, STab::Audit))])),
+            "guild-member" => {
+                let me = self.me();
+                let u = self.state(&g).and_then(|s| guild::sorted_members(s).into_iter().map(|m| m.user).find(|u| Some(*u) != me))?;
+                return Some(Task::batch([open, self.update_guild(GMsg::Member(g, u))]));
+            }
+            _ => return None,
+        }
+        Some(open)
+    }
+
+    // ------------------------------------------------------------ eventos
+
+    pub(crate) fn on_guild_event(&mut self, e: carillon_core::Event) -> Task<Msg> {
+        use carillon_core::Event;
+        match e {
+            Event::Guild { id } => {
+                self.reload_guilds();
+                if matches!(self.view, Some(View::Channel(g, _)) if g == id) {
+                    self.reload_gmessages();
+                }
+            }
+            Event::GuildMessage { guild, channel, id, new } => {
+                let viewing = self.view == Some(View::Channel(guild, channel));
+                let me = self.me();
+                if new
+                    && let Some(n) = &self.node
+                    && let Some(m) = n.guild_message(&id)
+                    && Some(m.author) != me
+                {
+                    self.gtyping.retain(|(g, c, u), _| !(*g == guild && *c == channel && *u == m.author));
+                    if viewing && self.focused {
+                        n.mark_channel_read(&guild, &channel);
+                    }
+                    // menção: @apelido
+                    let mention = format!("@{}", self.me_nick).to_lowercase();
+                    if m.body.to_lowercase().contains(&mention) && !(viewing && self.focused)
+                        && let Some(s) = self.state(&guild)
+                    {
+                        let ch = s.channels.iter().find(|c| c.id == channel).map(|c| c.name.clone()).unwrap_or_default();
+                        crate::notify(&format!("{} em #{ch} ({})", s.name_of(&m.author), s.name), &m.body);
+                    }
+                }
+                if let Some(n) = &self.node {
+                    self.gunread.insert(guild, n.guild_unread(&guild));
+                }
+                if viewing {
+                    self.reload_gmessages();
+                    self.progress.remove(&id);
+                    if new {
+                        return to_bottom();
+                    }
+                }
+            }
+            Event::GuildTyping { guild, channel, user } => {
+                self.gtyping.insert((guild, channel, user), Instant::now());
+            }
+            Event::Joined(Ok((g, name))) => {
+                if matches!(self.modal, Some(Modal::Guild(GModal::Add(_)))) {
+                    self.modal = None;
+                }
+                self.reload_guilds();
+                self.toast(format!("Você entrou em {name}!"));
+                if let Some(ch) = self.first_channel(&g) {
+                    return self.open_view(View::Channel(g, ch));
+                }
+            }
+            Event::Joined(Err(e)) => match &mut self.modal {
+                Some(Modal::Guild(GModal::Add(a))) => {
+                    a.joining = false;
+                    a.error = Some(e);
+                }
+                _ => self.toast(format!("Não deu para entrar: {e}")),
+            },
+            Event::GuildGone { reason, .. } => {
+                self.reload_guilds();
+                if !reason.is_empty() {
+                    self.alert(reason);
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    // ------------------------------------------------------------ update
+
+    pub(crate) fn update_guild(&mut self, m: GMsg) -> Task<Msg> {
+        let Some(n) = self.node.clone() else { return Task::none() };
+        match m {
+            GMsg::OpenAdd => {
+                self.modal = Some(Modal::Guild(GModal::Add(GuildAdd {
+                    name: format!("Guilda de {}", self.me_nick),
+                    code: String::new(),
+                    error: None,
+                    joining: false,
+                })));
+                return operation::focus(GUILD_INPUT);
+            }
+            GMsg::AddName(s) => {
+                if let Some(Modal::Guild(GModal::Add(a))) = &mut self.modal {
+                    a.name = s.chars().take(64).collect();
+                    a.error = None;
+                }
+            }
+            GMsg::AddCode(s) => {
+                if let Some(Modal::Guild(GModal::Add(a))) = &mut self.modal {
+                    a.code = s;
+                    a.error = None;
+                }
+            }
+            GMsg::PasteInvite => return iced::clipboard::read().map(|s| Msg::G(GMsg::PastedInvite(s))),
+            GMsg::PastedInvite(s) => {
+                if let (Some(s), Some(Modal::Guild(GModal::Add(a)))) = (s, &mut self.modal) {
+                    a.code = s.trim().to_string();
+                }
+            }
+            GMsg::Create => {
+                let Some(Modal::Guild(GModal::Add(a))) = &mut self.modal else { return Task::none() };
+                match n.create_guild(&a.name) {
+                    Ok(g) => {
+                        self.modal = None;
+                        self.reload_guilds();
+                        self.toast("Guilda fundada! Chame o pessoal com \"Convidar pessoas\".");
+                        if let Some(ch) = self.first_channel(&g) {
+                            return self.open_view(View::Channel(g, ch));
+                        }
+                    }
+                    Err(e) => a.error = Some(err(e)),
+                }
+            }
+            GMsg::Join => {
+                let Some(Modal::Guild(GModal::Add(a))) = &mut self.modal else { return Task::none() };
+                match n.join_guild(&a.code) {
+                    Ok(_) => a.joining = true,
+                    Err(e) => a.error = Some(err(e)),
+                }
+            }
+            GMsg::Select(g) => {
+                if let Some(ch) = self.first_channel(&g) {
+                    return self.open_view(View::Channel(g, ch));
+                }
+            }
+            GMsg::Menu => self.guild_menu = !self.guild_menu,
+            GMsg::Invite(g) => {
+                self.guild_menu = false;
+                let secs = Some(7 * 86400);
+                let (code, error) = match n.create_invite(&g, secs.map(std::time::Duration::from_secs)) {
+                    Ok(c) => (Some(c), None),
+                    Err(e) => (None, Some(err(e))),
+                };
+                self.modal = Some(Modal::Guild(GModal::Invite { guild: g, code, secs, error }));
+            }
+            GMsg::InviteFor(new_secs) => {
+                if let Some(Modal::Guild(GModal::Invite { guild, code, secs, error })) = &mut self.modal {
+                    // o anterior fica valendo até expirar; dá para revogar nas configurações
+                    match n.create_invite(guild, new_secs.map(std::time::Duration::from_secs)) {
+                        Ok(c) => {
+                            *code = Some(c);
+                            *secs = new_secs;
+                            *error = None;
+                        }
+                        Err(e) => *error = Some(err(e)),
+                    }
+                }
+            }
+            GMsg::Copy(s) => {
+                self.toast("Copiado!");
+                return iced::clipboard::write(s);
+            }
+            GMsg::NewChannel(g, voice) => {
+                self.guild_menu = false;
+                self.modal = Some(Modal::Guild(GModal::Channel(ChannelForm {
+                    guild: g,
+                    id: None,
+                    name: String::new(),
+                    topic: String::new(),
+                    voice,
+                    error: None,
+                })));
+                return operation::focus(GUILD_INPUT);
+            }
+            GMsg::EditChannel(g, id) => {
+                if let Some(c) = self.state(&g).and_then(|s| s.channels.iter().find(|c| c.id == id)) {
+                    self.modal = Some(Modal::Guild(GModal::Channel(ChannelForm {
+                        guild: g,
+                        id: Some(id),
+                        name: c.name.clone(),
+                        topic: c.topic.clone(),
+                        voice: c.voice,
+                        error: None,
+                    })));
+                }
+            }
+            GMsg::ChName(s) => {
+                if let Some(Modal::Guild(GModal::Channel(f))) = &mut self.modal {
+                    f.name = s.chars().take(48).collect();
+                }
+            }
+            GMsg::ChTopic(s) => {
+                if let Some(Modal::Guild(GModal::Channel(f))) = &mut self.modal {
+                    f.topic = s.chars().take(256).collect();
+                }
+            }
+            GMsg::ChSave => {
+                let Some(Modal::Guild(GModal::Channel(f))) = &mut self.modal else { return Task::none() };
+                match n.upsert_channel(&f.guild, f.id, &f.name, &f.topic, f.voice) {
+                    Ok(id) => {
+                        let (g, voice, new) = (f.guild, f.voice, f.id.is_none());
+                        self.modal = None;
+                        self.reload_guilds();
+                        if new && !voice {
+                            return self.open_view(View::Channel(g, id));
+                        }
+                    }
+                    Err(e) => f.error = Some(err(e)),
+                }
+            }
+            GMsg::ChDelete => {
+                let Some(Modal::Guild(GModal::Channel(f))) = &mut self.modal else { return Task::none() };
+                if let Some(id) = f.id {
+                    match n.delete_channel(&f.guild, &id) {
+                        Ok(()) => {
+                            self.modal = None;
+                            self.reload_guilds();
+                        }
+                        Err(e) => f.error = Some(err(e)),
+                    }
+                }
+            }
+            GMsg::Settings(g, tab) => {
+                self.guild_menu = false;
+                if let Some(s) = self.state(&g) {
+                    let icon_handle = (!s.icon.is_empty()).then(|| image::Handle::from_bytes(s.icon.clone()));
+                    self.modal = Some(Modal::Guild(GModal::Settings(Box::new(Settings {
+                        guild: g,
+                        tab,
+                        name: s.name.clone(),
+                        icon: None,
+                        icon_handle,
+                        role: None,
+                        msg: None,
+                    }))));
+                }
+            }
+            GMsg::Tab(t) => {
+                if let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal {
+                    s.tab = t;
+                    s.msg = None;
+                }
+            }
+            GMsg::GName(v) => {
+                if let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal {
+                    s.name = v.chars().take(64).collect();
+                }
+            }
+            GMsg::GIconPick => {
+                return Task::future(async {
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Ícone da guilda")
+                        .add_filter("Imagens", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+                        .pick_file()
+                        .await
+                        .map(|f| f.path().to_path_buf())
+                })
+                .map(|p| Msg::G(GMsg::GIconPicked(p)));
+            }
+            GMsg::GIconPicked(p) => {
+                if let (Some(p), Some(Modal::Guild(GModal::Settings(s)))) = (p, &mut self.modal) {
+                    match carillon_core::make_avatar(&p) {
+                        Ok(b) => {
+                            s.icon_handle = Some(image::Handle::from_bytes(b.clone()));
+                            s.icon = Some(b);
+                        }
+                        Err(e) => s.msg = Some(Err(err(e))),
+                    }
+                }
+            }
+            GMsg::GSaveMeta => {
+                let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal else { return Task::none() };
+                s.msg = Some(n.set_guild_meta(&s.guild, &s.name, s.icon.take()).map(|_| "Salvo.".into()).map_err(err));
+            }
+            GMsg::RoleSel(id) => {
+                let form = id.and_then(|id| {
+                    let Some(Modal::Guild(GModal::Settings(s))) = &self.modal else { return None };
+                    let st = self.state(&s.guild)?;
+                    let r = st.role(&id)?;
+                    Some(RoleForm { id: Some(r.id), name: r.name.clone(), color: r.color, perms: r.perms })
+                });
+                if let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal {
+                    s.role = form;
+                    s.msg = None;
+                }
+            }
+            GMsg::RoleNew => {
+                if let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal {
+                    s.role = Some(RoleForm { id: None, name: "novo cargo".into(), color: 0x4fb6e8, perms: perm::EVERYONE_DEFAULT });
+                    s.msg = None;
+                }
+            }
+            GMsg::RoleName(v) => {
+                if let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal
+                    && let Some(r) = &mut s.role
+                {
+                    r.name = v.chars().take(32).collect();
+                }
+            }
+            GMsg::RoleColor(c) => {
+                if let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal
+                    && let Some(r) = &mut s.role
+                {
+                    r.color = c;
+                }
+            }
+            GMsg::RolePerm(bit, on) => {
+                if let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal
+                    && let Some(r) = &mut s.role
+                {
+                    if on {
+                        r.perms |= bit;
+                    } else {
+                        r.perms &= !bit;
+                    }
+                }
+            }
+            GMsg::RoleSave => {
+                let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal else { return Task::none() };
+                let Some(r) = s.role.clone() else { return Task::none() };
+                match n.upsert_role(&s.guild, r.id, &r.name, r.color, r.perms) {
+                    Ok(id) => {
+                        s.role = Some(RoleForm { id: Some(id), ..r });
+                        s.msg = Some(Ok("Cargo salvo.".into()));
+                    }
+                    Err(e) => s.msg = Some(Err(err(e))),
+                }
+            }
+            GMsg::RoleDelete(id) => {
+                let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal else { return Task::none() };
+                match n.delete_role(&s.guild, &id) {
+                    Ok(()) => {
+                        s.role = None;
+                        s.msg = Some(Ok("Cargo apagado.".into()));
+                    }
+                    Err(e) => s.msg = Some(Err(err(e))),
+                }
+            }
+            GMsg::RoleMove(id, up) => {
+                let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal else { return Task::none() };
+                if let Err(e) = n.move_role(&s.guild, &id, up) {
+                    s.msg = Some(Err(err(e)));
+                }
+            }
+            GMsg::Member(g, u) => {
+                self.modal = Some(Modal::Guild(GModal::Member(MemberForm {
+                    guild: g,
+                    user: u,
+                    reason: String::new(),
+                    purge: false,
+                    confirm: None,
+                    error: None,
+                })));
+            }
+            GMsg::MemberRole(role, on) => {
+                let Some(Modal::Guild(GModal::Member(f))) = &mut self.modal else { return Task::none() };
+                let Some(s) = n.guild(&f.guild) else { return Task::none() };
+                let Some(m) = s.members.get(&f.user) else { return Task::none() };
+                let mut roles = m.roles.clone();
+                roles.retain(|r| *r != role);
+                if on {
+                    roles.push(role);
+                }
+                f.error = n.set_member_roles(&f.guild, &f.user, roles).err().map(err);
+            }
+            GMsg::Reason(v) => {
+                if let Some(Modal::Guild(GModal::Member(f))) = &mut self.modal {
+                    f.reason = v.chars().take(200).collect();
+                }
+            }
+            GMsg::Purge(v) => {
+                if let Some(Modal::Guild(GModal::Member(f))) = &mut self.modal {
+                    f.purge = v;
+                }
+            }
+            GMsg::Ask(c) => {
+                if let Some(Modal::Guild(GModal::Member(f))) = &mut self.modal {
+                    f.confirm = c;
+                    f.error = None;
+                }
+            }
+            GMsg::Confirm => {
+                let Some(Modal::Guild(GModal::Member(f))) = &mut self.modal else { return Task::none() };
+                let nick = self.guilds.iter().find(|s| s.id == f.guild).map(|s| s.name_of(&f.user)).unwrap_or_default();
+                let res = match f.confirm {
+                    Some(true) => n.ban(&f.guild, &f.user, &f.reason, f.purge).map(|_| format!("{nick} foi banido.")),
+                    Some(false) => n.kick(&f.guild, &f.user, &f.reason).map(|_| format!("{nick} foi expulso.")),
+                    None => return Task::none(),
+                };
+                match res {
+                    Ok(t) => {
+                        self.modal = None;
+                        self.toast(t);
+                    }
+                    Err(e) => f.error = Some(err(e)),
+                }
+            }
+            GMsg::Unban(g, u) => {
+                if let Err(e) = n.unban(&g, &u) {
+                    self.toast(err(e));
+                }
+            }
+            GMsg::RevokeInvite(g, id) => {
+                if let Err(e) = n.revoke_invite(&g, &id) {
+                    self.toast(err(e));
+                }
+            }
+            GMsg::Leave(g, dissolve) => {
+                self.guild_menu = false;
+                self.modal = Some(Modal::Guild(GModal::Confirm { guild: g, dissolve }));
+            }
+            GMsg::ConfirmLeave => {
+                let Some(Modal::Guild(GModal::Confirm { guild, dissolve })) = &self.modal else { return Task::none() };
+                let (g, d) = (*guild, *dissolve);
+                let name = self.state(&g).map(|s| s.name.clone()).unwrap_or_default();
+                let res = if d { n.dissolve_guild(&g) } else { n.leave_guild(&g) };
+                self.modal = None;
+                match res {
+                    Ok(()) => {
+                        self.toast(if d { format!("{name} foi dissolvida.") } else { format!("Você saiu de {name}.") });
+                        self.reload_guilds();
+                    }
+                    Err(e) => self.toast(err(e)),
+                }
+            }
+            GMsg::ToggleMembers => self.hide_members = !self.hide_members,
+            GMsg::Edit(id) => {
+                if let Some(m) = self.gmessages.iter().find(|m| m.id == id) {
+                    self.editing = Some(id);
+                    self.composer = m.body.clone();
+                    return operation::focus(COMPOSER);
+                }
+            }
+        }
+        Task::none()
+    }
+
+    // ------------------------------------------------------------ view: barra
+
+    pub(crate) fn rail_guilds(&self) -> Column<'_, Msg> {
+        let mut col = Column::new().spacing(10).align_x(Alignment::Center);
+        let current = match self.view {
+            Some(View::Channel(g, _)) => Some(g),
+            _ => None,
+        };
+        for s in &self.guilds {
+            let active = current == Some(s.id);
+            let unread: u32 = self.gunread.get(&s.id).map(|m| m.values().sum()).unwrap_or(0);
+            let face: Element<_> = match self.icons.get(&s.id) {
+                Some((_, h)) => image(h.clone()).width(48).height(48).border_radius(if active { 16.0 } else { 24.0 }).into(),
+                None => {
+                    let initials: String = s
+                        .name
+                        .split_whitespace()
+                        .filter_map(|w| w.chars().next())
+                        .take(3)
+                        .collect::<String>()
+                        .to_uppercase();
+                    center(text(initials).size(16).font(SEMIBOLD).color(if active { ACCENT_INK } else { TEXT })).into()
+                }
+            };
+            let btn = button(container(face).width(48).height(48).center(48))
+                .padding(0)
+                .style(btn_rail(active))
+                .on_press(Msg::G(GMsg::Select(s.id)));
+            let dot: Element<_> = if unread > 0 && !active {
+                container(container(space()).width(10).height(10).style(dot(TEXT, RAIL)))
+                    .width(54)
+                    .height(54)
+                    .align_x(alignment::Horizontal::Right)
+                    .align_y(alignment::Vertical::Bottom)
+                    .into()
+            } else {
+                space().into()
+            };
+            let tip = container(
+                column![
+                    text(s.name.clone()).size(13).font(SEMIBOLD),
+                    text(format!("{} membros", s.members.len())).size(12).color(MUTED),
+                ]
+                .spacing(1),
+            )
+            .padding([6, 10])
+            .style(toast);
+            col = col.push(tooltip(stack![btn, dot], tip, tooltip::Position::Right));
+        }
+        col
+    }
+
+    // ------------------------------------------------------------ view: lateral
+
+    pub(crate) fn guild_sidebar(&self, g: GuildId, ch: ChannelId) -> (Element<'_, Msg>, Element<'_, Msg>) {
+        let Some(s) = self.state(&g) else { return (space().into(), space().into()) };
+        let me = self.me();
+        let p = me.map(|u| s.perms(&u)).unwrap_or(0);
+        let header = button(
+            row![
+                text(s.name.clone()).size(15).font(SEMIBOLD).wrapping(text::Wrapping::None).width(Length::Fill),
+                icon(if self.guild_menu { &ICONS.x } else { &ICONS.chevron_down }, 16.0, MUTED),
+            ]
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([14, 16])
+        .style(btn_item(self.guild_menu))
+        .on_press(Msg::G(GMsg::Menu));
+        let header = container(header).padding([8, 8]);
+
+        let mut list = Column::new().spacing(1).padding([4, 8]);
+        if self.guild_menu {
+            let item = |ic: &iced::widget::svg::Handle, label: &'static str, color: Color, msg: GMsg| {
+                button(row![icon(ic, 16.0, color), text(label).size(14).font(MEDIUM).color(color)].spacing(10).align_y(Alignment::Center))
+                    .width(Length::Fill)
+                    .padding([8, 10])
+                    .style(btn_ghost)
+                    .on_press(Msg::G(msg))
+            };
+            let mut menu = Column::new().spacing(1);
+            if p & perm::CREATE_INVITE != 0 {
+                menu = menu.push(item(&ICONS.user_plus, "Convidar pessoas", ACCENT2, GMsg::Invite(g)));
+            }
+            if p & (perm::MANAGE_SERVER | perm::MANAGE_ROLES | perm::KICK | perm::BAN) != 0 || p & perm::ADMIN != 0 {
+                menu = menu.push(item(&ICONS.settings, "Configurações da guilda", TEXT, GMsg::Settings(g, STab::Overview)));
+            } else {
+                menu = menu.push(item(&ICONS.users, "Membros e cargos", TEXT, GMsg::Settings(g, STab::Members)));
+            }
+            if p & perm::MANAGE_CHANNELS != 0 {
+                menu = menu.push(item(&ICONS.hash, "Criar canal", TEXT, GMsg::NewChannel(g, false)));
+            }
+            menu = menu.push(item(&ICONS.scroll, "Registro de auditoria", TEXT, GMsg::Settings(g, STab::Audit)));
+            if me.is_some_and(|u| s.is_owner(&u)) {
+                menu = menu.push(item(&ICONS.trash, "Dissolver guilda", BAD, GMsg::Leave(g, true)));
+            } else {
+                menu = menu.push(item(&ICONS.log_out, "Sair da guilda", BAD, GMsg::Leave(g, false)));
+            }
+            list = list.push(container(menu).padding(6).style(card));
+            list = list.push(space().height(8));
+        }
+
+        let unread = self.gunread.get(&g);
+        let section = |label: &'static str, voice: bool| {
+            let mut r = row![text(label).size(11).font(SEMIBOLD).color(FAINT).width(Length::Fill)].align_y(Alignment::Center);
+            if p & perm::MANAGE_CHANNELS != 0 {
+                r = r.push(
+                    tooltip(
+                        button(icon(&ICONS.plus, 14.0, MUTED)).padding(3).style(btn_ghost).on_press(Msg::G(GMsg::NewChannel(g, voice))),
+                        container(text("Criar canal").size(12)).padding([4, 8]).style(toast),
+                        tooltip::Position::Top,
+                    ),
+                );
+            }
+            container(r).padding(iced::Padding { top: 14.0, bottom: 4.0, left: 8.0, right: 4.0 })
+        };
+        list = list.push(section("CANAIS DE TEXTO", false));
+        for c in s.text_channels() {
+            let active = c.id == ch && matches!(self.view, Some(View::Channel(..)));
+            let n = unread.and_then(|u| u.get(&c.id)).copied().unwrap_or(0);
+            let mut r = row![
+                icon(&ICONS.hash, 17.0, if active || n > 0 { TEXT } else { FAINT }),
+                text(c.name.clone())
+                    .size(15)
+                    .font(if n > 0 { SEMIBOLD } else { MEDIUM })
+                    .color(if active || n > 0 { TEXT } else { MUTED })
+                    .wrapping(text::Wrapping::None)
+                    .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if n > 0 && !active {
+                r = r.push(container(text(n.min(99).to_string()).size(11).font(BOLD)).padding([1, 7]).style(badge(BAD)));
+            }
+            if active && p & perm::MANAGE_CHANNELS != 0 {
+                r = r.push(
+                    button(icon(&ICONS.settings, 14.0, MUTED)).padding(2).style(btn_ghost).on_press(Msg::G(GMsg::EditChannel(g, c.id))),
+                );
+            }
+            list = list.push(button(r).width(Length::Fill).padding([7, 8]).style(btn_item(active)).on_press(Msg::Open(View::Channel(g, c.id))));
+        }
+        list = list.push(section("CANAIS DE VOZ", true));
+        for c in s.channels.iter().filter(|c| c.voice) {
+            let mut r = row![
+                icon(&ICONS.volume, 17.0, FAINT),
+                text(c.name.clone()).size(15).font(MEDIUM).color(MUTED).wrapping(text::Wrapping::None).width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if p & perm::MANAGE_CHANNELS != 0 {
+                r = r.push(button(icon(&ICONS.settings, 14.0, FAINT)).padding(2).style(btn_ghost).on_press(Msg::G(GMsg::EditChannel(g, c.id))));
+            }
+            list = list.push(tooltip(
+                container(r).padding([7, 8]).width(Length::Fill),
+                container(column![text("Canal de voz").size(12).font(SEMIBOLD), text("A voz chega na fase 3").size(11).color(MUTED)].spacing(1))
+                    .padding([5, 9])
+                    .style(toast),
+                tooltip::Position::Right,
+            ));
+        }
+        (header.into(), scrollable(list).style(scroll).height(Length::Fill).into())
+    }
+
+    // ------------------------------------------------------------ view: canal
+
+    pub(crate) fn channel_view(&self, g: GuildId, ch: ChannelId) -> Element<'_, Msg> {
+        let Some(s) = self.state(&g) else { return space().into() };
+        let Some(c) = s.channels.iter().find(|c| c.id == ch) else { return space().into() };
+        let me = self.me();
+        let p = me.map(|u| s.perms(&u)).unwrap_or(0);
+        let mut head = row![icon(&ICONS.hash, 22.0, FAINT), text(c.name.clone()).size(16).font(SEMIBOLD)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if !c.topic.is_empty() {
+            head = head
+                .push(container(space()).width(1).height(20).style(bg(LINE2)))
+                .push(text(c.topic.clone()).size(13).color(MUTED).wrapping(text::Wrapping::None));
+        }
+        head = head.push(space::horizontal());
+        if p & perm::CREATE_INVITE != 0 {
+            head = head.push(tooltip(
+                button(icon(&ICONS.user_plus, 19.0, MUTED)).padding(8).style(btn_ghost).on_press(Msg::G(GMsg::Invite(g))),
+                container(text("Convidar pessoas").size(12)).padding([5, 9]).style(toast),
+                tooltip::Position::Bottom,
+            ));
+        }
+        head = head.push(tooltip(
+            button(icon(&ICONS.users, 19.0, if self.hide_members { FAINT } else { TEXT }))
+                .padding(8)
+                .style(btn_ghost)
+                .on_press(Msg::G(GMsg::ToggleMembers)),
+            container(text(if self.hide_members { "Mostrar membros" } else { "Esconder membros" }).size(12)).padding([5, 9]).style(toast),
+            tooltip::Position::Bottom,
+        ));
+        let header = container(head.spacing(10)).padding([10, 18]).style(header_bar);
+
+        let mut col = Column::new();
+        col = col.push(
+            container(
+                column![
+                    container(icon(&ICONS.hash, 40.0, TEXT)).padding(14).style(panel(CARD2, 40.0)),
+                    text(format!("Bem-vindo a #{}!", c.name)).size(26).font(BOLD),
+                    text(format!(
+                        "Este é o começo do canal #{} de {}. Cada membro guarda uma cópia e repassa para os outros: não existe servidor.",
+                        c.name, s.name
+                    ))
+                    .size(14)
+                    .color(MUTED),
+                ]
+                .spacing(8),
+            )
+            .padding(iced::Padding { top: 28.0, bottom: 18.0, left: 20.0, right: 20.0 }),
+        );
+        let mut prev: Option<&GuildMsg> = None;
+        for m in &self.gmessages {
+            let grouped = prev.is_some_and(|p| p.author == m.author && m.ts - p.ts < 5 * 60 * 1000 && m.reply.is_none());
+            col = col.push(self.gmessage_view(s, m, grouped, p));
+            prev = Some(m);
+        }
+        let log = scrollable(container(col).padding(iced::Padding { top: 8.0, bottom: 18.0, left: 0.0, right: 0.0 }))
+            .id(MSG_LOG)
+            .anchor_bottom()
+            .style(scroll)
+            .height(Length::Fill);
+
+        // digitando
+        let typers: Vec<String> = self
+            .gtyping
+            .keys()
+            .filter(|(gg, cc, _)| *gg == g && *cc == ch)
+            .map(|(_, _, u)| s.name_of(u))
+            .collect();
+        let typing: Element<_> = match typers.len() {
+            0 => text(" ").size(12).into(),
+            1 => text(format!("{} está digitando…", typers[0])).size(12).color(MUTED).into(),
+            _ => text(format!("{} estão digitando…", typers.join(", "))).size(12).color(MUTED).into(),
+        };
+        let can_send = p & perm::SEND != 0;
+        let placeholder = if self.editing.is_some() {
+            "Editando mensagem (Enter salva, Esc cancela)".to_string()
+        } else if can_send {
+            format!("Conversar em #{}", c.name)
+        } else {
+            "Você não tem permissão para escrever aqui".to_string()
+        };
+        let composer = self.composer_box(placeholder, can_send);
+
+        let chat = column![
+            log,
+            container(column![composer, container(typing).padding([3, 6])].spacing(2)).padding(iced::Padding {
+                top: 0.0,
+                bottom: 6.0,
+                left: 18.0,
+                right: 18.0
+            })
+        ]
+        .width(Length::Fill);
+        let body: Element<_> = if self.hide_members { chat.into() } else { row![chat, self.members_panel(s)].into() };
+        column![header, body].into()
+    }
+
+    fn gmessage_view<'a>(&'a self, s: &'a GuildState, m: &'a GuildMsg, grouped: bool, perms: u64) -> Element<'a, Msg> {
+        let me = self.me();
+        let mine = Some(m.author) == me;
+        let nick = s.name_of(&m.author);
+        let color = s.color(&m.author).map(rgb).unwrap_or(if mine { ACCENT2 } else { TEXT });
+        let av = if mine { self.me_avatar.as_ref() } else { self.mavatars.get(&m.author).map(|a| &a.1) };
+        let hovered = self.hovered == Some(m.id);
+        let mention = !mine && m.body.to_lowercase().contains(&format!("@{}", self.me_nick).to_lowercase());
+
+        let mut body = Column::new().spacing(6);
+        if let Some(r) = m.reply
+            && let Some(orig) = self.gmessages.iter().find(|x| x.id == r)
+        {
+            body = body.push(
+                text(format!("↪ {}: {}", s.name_of(&orig.author), orig.body.chars().take(80).collect::<String>()))
+                    .size(12)
+                    .color(FAINT),
+            );
+        }
+        if !m.body.is_empty() {
+            let mut line = row![text(m.body.clone()).size(15).color(TEXT).line_height(1.4)].spacing(6).align_y(Alignment::End);
+            if m.edited > 0 {
+                line = line.push(text("(editado)").size(11).color(FAINT));
+            }
+            body = body.push(line);
+        }
+        if let Some(file) = &m.file {
+            let available = !self.guild_file_peers_offline(s, m);
+            body = body.push(self.file_box(m.id, m.file_path.as_ref(), mine, available, file));
+        }
+
+        let line: Element<_> = if grouped {
+            row![
+                container(if hovered { text(ui::fmt_clock(m.ts)).size(11).color(FAINT) } else { text("").size(11) })
+                    .width(56)
+                    .align_x(alignment::Horizontal::Center)
+                    .padding(iced::Padding { top: 4.0, ..Default::default() }),
+                container(body).width(Length::Fill),
+            ]
+            .into()
+        } else {
+            let mut name = row![
+                button(text(nick.clone()).size(15).font(SEMIBOLD).color(color))
+                    .padding(0)
+                    .style(|_, _| button::Style::default())
+                    .on_press(Msg::G(GMsg::Member(s.id, m.author))),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if s.is_owner(&m.author) {
+                name = name.push(icon(&ICONS.crown, 13.0, ACCENT));
+            }
+            name = name.push(text(ui::fmt_time(m.ts)).size(12).color(FAINT));
+            row![
+                container(
+                    button(avatar(av, &nick, &m.author, 40.0))
+                        .padding(0)
+                        .style(|_, _| button::Style::default())
+                        .on_press(Msg::G(GMsg::Member(s.id, m.author)))
+                )
+                .width(56)
+                .align_x(alignment::Horizontal::Center),
+                column![name, body].spacing(3).width(Length::Fill),
+            ]
+            .into()
+        };
+
+        let mut actions = row![].spacing(2);
+        if hovered {
+            if !m.body.is_empty() {
+                actions = actions.push(button(icon(&ICONS.copy, 15.0, MUTED)).padding(6).style(btn_ghost).on_press(Msg::CopyText(m.body.clone())));
+            }
+            if mine && !m.body.is_empty() {
+                actions = actions.push(button(icon(&ICONS.pencil, 15.0, MUTED)).padding(6).style(btn_ghost).on_press(Msg::G(GMsg::Edit(m.id))));
+            }
+            if mine || perms & perm::MANAGE_MESSAGES != 0 {
+                let tip = if mine { "Apagar" } else { "Apagar (moderação)" };
+                actions = actions.push(tooltip(
+                    button(icon(&ICONS.trash, 15.0, BAD)).padding(6).style(btn_ghost).on_press(Msg::Delete(m.id)),
+                    container(text(tip).size(12)).padding([4, 8]).style(toast),
+                    tooltip::Position::Top,
+                ));
+            }
+        }
+        let actions = container(actions).style(move |_| container::Style {
+            background: hovered.then(|| CARD2.into()),
+            border: iced::Border { radius: 8.0.into(), width: if hovered { 1.0 } else { 0.0 }, color: LINE2 },
+            ..Default::default()
+        });
+        let content = container(row![line, container(actions).padding([0, 6])].align_y(Alignment::Start))
+            .padding(iced::Padding { top: if grouped { 2.0 } else { 12.0 }, bottom: 2.0, left: 6.0, right: 12.0 })
+            .width(Length::Fill)
+            .style(move |t| {
+                if mention {
+                    container::Style {
+                        background: Some(Color { a: 0.08, ..ACCENT }.into()),
+                        border: iced::Border { width: 0.0, ..Default::default() },
+                        ..Default::default()
+                    }
+                } else {
+                    msg_hover(hovered)(t)
+                }
+            });
+        mouse_area(content).on_enter(Msg::Hover(Some(m.id))).on_exit(Msg::Unhover(m.id)).into()
+    }
+
+    /// Ninguém (além de mim) que poderia ter o arquivo está online?
+    fn guild_file_peers_offline(&self, s: &GuildState, _m: &GuildMsg) -> bool {
+        let me = self.me();
+        let Some(n) = &self.node else { return true };
+        !s.members.keys().any(|u| Some(*u) != me && n.is_online(u))
+    }
+
+    fn members_panel<'a>(&'a self, s: &'a GuildState) -> Element<'a, Msg> {
+        let Some(n) = &self.node else { return space().into() };
+        let me = self.me();
+        let online = |u: &EndpointId| Some(*u) == me || n.is_online(u);
+        let mut groups: Vec<(String, Vec<&guild::Member>)> = Vec::new();
+        let mut on_rest = Vec::new();
+        let mut off = Vec::new();
+        for m in guild::sorted_members(s) {
+            if !online(&m.user) {
+                off.push(m);
+                continue;
+            }
+            match guild::hoist(s, &m.user).and_then(|r| s.role(&r)) {
+                Some(r) => match groups.iter_mut().find(|(n, _)| *n == r.name) {
+                    Some(g) => g.1.push(m),
+                    None => groups.push((r.name.clone(), vec![m])),
+                },
+                None => on_rest.push(m),
+            }
+        }
+        if !on_rest.is_empty() {
+            groups.push(("Online".into(), on_rest));
+        }
+        if !off.is_empty() {
+            groups.push(("Offline".into(), off));
+        }
+        let mut col = Column::new().spacing(2).padding([12, 8]);
+        for (name, ms) in groups {
+            col = col.push(
+                container(text(format!("{} — {}", name.to_uppercase(), ms.len())).size(11).font(SEMIBOLD).color(FAINT))
+                    .padding(iced::Padding { top: 12.0, bottom: 4.0, left: 8.0, right: 0.0 }),
+            );
+            for m in ms {
+                let is_on = online(&m.user);
+                let av = if Some(m.user) == me { self.me_avatar.as_ref() } else { self.mavatars.get(&m.user).map(|a| &a.1) };
+                let color = s.color(&m.user).map(rgb).unwrap_or(TEXT);
+                let mut r = row![
+                    avatar_presence(av, &m.nick, &m.user, 32.0, is_on, SIDEBAR),
+                    text(m.nick.clone())
+                        .size(14)
+                        .font(MEDIUM)
+                        .color(if is_on { color } else { FAINT })
+                        .wrapping(text::Wrapping::None)
+                        .width(Length::Fill),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center);
+                if s.is_owner(&m.user) {
+                    r = r.push(icon(&ICONS.crown, 14.0, ACCENT));
+                }
+                col = col.push(
+                    button(r).width(Length::Fill).padding([5, 8]).style(btn_item(false)).on_press(Msg::G(GMsg::Member(s.id, m.user))),
+                );
+            }
+        }
+        container(scrollable(col).style(scroll).height(Length::Fill)).width(240).height(Length::Fill).style(bg(SIDEBAR)).into()
+    }
+
+    // ------------------------------------------------------------ modais
+
+    pub(crate) fn guild_modal_view<'a>(&'a self, m: &'a GModal) -> Element<'a, Msg> {
+        match m {
+            GModal::Add(a) => self.guild_add_view(a),
+            GModal::Invite { guild, code, secs, error } => self.invite_view(guild, code, *secs, error),
+            GModal::Channel(f) => self.channel_form(f),
+            GModal::Settings(s) => self.settings_view(s),
+            GModal::Member(f) => self.member_view(f),
+            GModal::Confirm { guild, dissolve } => self.confirm_view(guild, *dissolve),
+        }
+    }
+
+    fn guild_add_view<'a>(&'a self, a: &'a GuildAdd) -> Element<'a, Msg> {
+        let err: Element<_> = match &a.error {
+            Some(e) => text(e.clone()).size(13).color(BAD).into(),
+            None => space().into(),
+        };
+        let create = column![
+            row![
+                container(icon(&ICONS.crown, 22.0, ACCENT_INK)).padding(10).style(panel(ACCENT, 10.0)),
+                column![
+                    text("Fundar uma guilda").size(17).font(SEMIBOLD),
+                    text("Você vira o dono. Ela existe nos PCs dos membros, sem servidor nenhum.").size(12).color(MUTED),
+                ]
+                .spacing(2)
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            row![
+                text_input("Nome da guilda", &a.name)
+                    .id(GUILD_INPUT)
+                    .on_input(|s| Msg::G(GMsg::AddName(s)))
+                    .on_submit(Msg::G(GMsg::Create))
+                    .padding([10, 12])
+                    .size(15)
+                    .style(input),
+                button(text("Fundar").size(14).font(SEMIBOLD))
+                    .padding([10, 18])
+                    .style(btn_primary)
+                    .on_press_maybe((!a.name.trim().is_empty()).then_some(Msg::G(GMsg::Create))),
+            ]
+            .spacing(8),
+        ]
+        .spacing(12);
+        let join = column![
+            row![
+                container(icon(&ICONS.log_in, 22.0, ACCENT)).padding(10).style(panel(FILE_ICON_BG, 10.0)),
+                column![
+                    text("Entrar numa guilda").size(17).font(SEMIBOLD),
+                    text("Cole o convite (começa com SRV). Quem convidou precisa estar online.").size(12).color(MUTED),
+                ]
+                .spacing(2)
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            row![
+                text_input("SRV…", &a.code)
+                    .on_input(|s| Msg::G(GMsg::AddCode(s)))
+                    .on_submit(Msg::G(GMsg::Join))
+                    .padding([10, 12])
+                    .size(14)
+                    .style(input),
+                button(text("Colar").size(13)).padding([10, 12]).style(btn_secondary).on_press(Msg::G(GMsg::PasteInvite)),
+                button(text(if a.joining { "Entrando…" } else { "Entrar" }).size(14).font(SEMIBOLD))
+                    .padding([10, 18])
+                    .style(btn_primary)
+                    .on_press_maybe((!a.code.trim().is_empty() && !a.joining).then_some(Msg::G(GMsg::Join))),
+            ]
+            .spacing(8),
+        ]
+        .spacing(12);
+        modal_frame(
+            "Guildas",
+            column![
+                create,
+                row![
+                    container(space().height(1)).width(Length::Fill).style(bg(LINE)),
+                    text("ou").size(12).color(FAINT),
+                    container(space().height(1)).width(Length::Fill).style(bg(LINE))
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                join,
+                err
+            ]
+            .spacing(18)
+            .into(),
+            540.0,
+        )
+    }
+
+    fn invite_view<'a>(&'a self, g: &'a GuildId, code: &'a Option<String>, secs: Option<u64>, error: &'a Option<String>) -> Element<'a, Msg> {
+        let name = self.state(g).map(|s| s.name.clone()).unwrap_or_default();
+        let mut col = column![
+            text(format!("Mande este convite para quem você quer em {name}.")).size(14).color(MUTED),
+        ]
+        .spacing(14);
+        if let Some(c) = code {
+            col = col.push(
+                row![
+                    container(text(c.clone()).size(12).font(iced::Font::MONOSPACE).color(ACCENT2).wrapping(text::Wrapping::Glyph))
+                        .padding(12)
+                        .width(Length::Fill)
+                        .style(panel(CODE_BG, 8.0)),
+                    button(row![icon(&ICONS.copy, 15.0, ACCENT_INK), text("Copiar").size(14).font(SEMIBOLD)].spacing(6).align_y(Alignment::Center))
+                        .padding([10, 14])
+                        .style(btn_primary)
+                        .on_press(Msg::G(GMsg::Copy(c.clone()))),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+        let opt = |label: &'static str, v: Option<u64>| {
+            button(text(label).size(13).font(MEDIUM)).padding([6, 12]).style(btn_tab(secs == v)).on_press(Msg::G(GMsg::InviteFor(v)))
+        };
+        col = col.push(
+            row![
+                text("Vale por").size(13).color(MUTED),
+                opt("1 hora", Some(3600)),
+                opt("1 dia", Some(86400)),
+                opt("7 dias", Some(7 * 86400)),
+                opt("Sempre", None)
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+        col = col.push(
+            text("Para entrar, a pessoa precisa achar alguém da guilda online (você ou outro membro). Convites podem ser revogados nas configurações.")
+                .size(12)
+                .color(FAINT),
+        );
+        if let Some(e) = error {
+            col = col.push(text(e.clone()).size(13).color(BAD));
+        }
+        modal_frame("Convidar pessoas", col.into(), 560.0)
+    }
+
+    fn channel_form<'a>(&'a self, f: &'a ChannelForm) -> Element<'a, Msg> {
+        let title = match (f.id.is_some(), f.voice) {
+            (false, false) => "Criar canal de texto",
+            (false, true) => "Criar canal de voz",
+            (true, false) => "Editar canal",
+            (true, true) => "Editar canal de voz",
+        };
+        let preview = guild::channel_name(&f.name, f.voice);
+        let mut col = column![
+            text("NOME").size(11).font(SEMIBOLD).color(FAINT),
+            text_input(if f.voice { "Sala de voz" } else { "novo-canal" }, &f.name)
+                .id(GUILD_INPUT)
+                .on_input(|s| Msg::G(GMsg::ChName(s)))
+                .on_submit(Msg::G(GMsg::ChSave))
+                .padding([10, 12])
+                .size(15)
+                .style(input),
+        ]
+        .spacing(8);
+        if !f.voice && !f.name.is_empty() && preview != f.name {
+            col = col.push(text(format!("vai ficar: #{preview}")).size(12).color(FAINT));
+        }
+        if !f.voice {
+            col = col.push(space().height(4)).push(text("TÓPICO (OPCIONAL)").size(11).font(SEMIBOLD).color(FAINT)).push(
+                text_input("Do que se fala aqui", &f.topic)
+                    .on_input(|s| Msg::G(GMsg::ChTopic(s)))
+                    .on_submit(Msg::G(GMsg::ChSave))
+                    .padding([10, 12])
+                    .size(14)
+                    .style(input),
+            );
+        }
+        if let Some(e) = &f.error {
+            col = col.push(text(e.clone()).size(13).color(BAD));
+        }
+        let mut actions = row![].spacing(8);
+        if f.id.is_some() {
+            actions = actions.push(button(text("Apagar canal").size(13)).padding([9, 14]).style(btn_danger).on_press(Msg::G(GMsg::ChDelete)));
+        }
+        actions = actions.push(space::horizontal()).push(
+            button(text(if f.id.is_some() { "Salvar" } else { "Criar" }).size(14).font(SEMIBOLD))
+                .padding([9, 18])
+                .style(btn_primary)
+                .on_press_maybe((!f.name.trim().is_empty()).then_some(Msg::G(GMsg::ChSave))),
+        );
+        col = col.push(space().height(6)).push(actions);
+        modal_frame(title, col.into(), 480.0)
+    }
+
+    fn confirm_view<'a>(&'a self, g: &'a GuildId, dissolve: bool) -> Element<'a, Msg> {
+        let name = self.state(g).map(|s| s.name.clone()).unwrap_or_default();
+        let (title, body, label) = if dissolve {
+            (
+                "Dissolver guilda",
+                format!("{name} deixa de existir para todos os membros: ninguém mais consegue mandar mensagens nem entrar. O histórico continua no PC de cada um."),
+                "Dissolver",
+            )
+        } else {
+            ("Sair da guilda", format!("Você sai de {name}. Para voltar, vai precisar de um convite novo."), "Sair")
+        };
+        modal_frame(
+            title,
+            column![
+                text(body).size(14).color(MUTED),
+                row![
+                    space::horizontal(),
+                    button(text("Cancelar").size(14)).padding([9, 16]).style(btn_secondary).on_press(Msg::CloseModal),
+                    button(text(label).size(14).font(SEMIBOLD)).padding([9, 16]).style(btn_danger).on_press(Msg::G(GMsg::ConfirmLeave)),
+                ]
+                .spacing(8)
+            ]
+            .spacing(18)
+            .into(),
+            460.0,
+        )
+    }
+
+    fn member_view<'a>(&'a self, f: &'a MemberForm) -> Element<'a, Msg> {
+        let Some(s) = self.state(&f.guild) else { return space().into() };
+        let me = self.me();
+        let Some(m) = s.members.get(&f.user) else {
+            return modal_frame("Membro", text("Essa pessoa não está mais na guilda.").size(14).color(MUTED).into(), 420.0);
+        };
+        let mine = Some(f.user) == me;
+        let av = if mine { self.me_avatar.as_ref() } else { self.mavatars.get(&f.user).map(|a| &a.1) };
+        let online = mine || self.node.as_ref().is_some_and(|n| n.is_online(&f.user));
+        let my = me.map(|u| s.perms(&u)).unwrap_or(0);
+        let outranks = me.is_some_and(|u| s.outranks(&u, &f.user));
+        let my_top = me.map(|u| s.top(&u)).unwrap_or(-1);
+        let owner_me = me.is_some_and(|u| s.is_owner(&u));
+
+        let mut title = row![text(m.nick.clone()).size(22).font(BOLD).color(s.color(&f.user).map(rgb).unwrap_or(TEXT))]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if s.is_owner(&f.user) {
+            title = title.push(tooltip(icon(&ICONS.crown, 18.0, ACCENT), container(text("Dono").size(12)).padding([4, 8]).style(toast), tooltip::Position::Top));
+        }
+        let friend = self.friend(&f.user).is_some();
+        let mut col = column![
+            row![
+                avatar_presence(av, &m.nick, &f.user, 72.0, online, CARD),
+                column![
+                    title,
+                    text(format!("Na guilda desde {}", ui::fmt_time(m.joined))).size(12).color(MUTED),
+                    text(if friend { "Seu amigo".to_string() } else { format!("ID {}", f.user.fmt_short()) }).size(12).color(FAINT),
+                ]
+                .spacing(4)
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(16);
+
+        // cargos
+        let can_roles = my & perm::MANAGE_ROLES != 0 && (mine || outranks);
+        let mut roles = Column::new().spacing(6);
+        roles = roles.push(text("CARGOS").size(11).font(SEMIBOLD).color(FAINT));
+        let mut any = false;
+        for r in s.roles.iter().filter(|r| r.id != guild::EVERYONE) {
+            let has = m.roles.contains(&r.id);
+            let editable = can_roles && (owner_me || r.position < my_top);
+            if !has && !editable {
+                continue;
+            }
+            any = true;
+            let swatch = container(space()).width(12).height(12).style(dot(if r.color == 0 { MUTED } else { rgb(r.color) }, CARD));
+            let mut line = row![swatch, text(r.name.clone()).size(14).font(MEDIUM).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
+            if editable {
+                let id = r.id;
+                line = line.push(toggler(has).on_toggle(move |v| Msg::G(GMsg::MemberRole(id, v))).size(18));
+            }
+            roles = roles.push(container(line).padding([6, 10]).style(panel(CARD2, 8.0)));
+        }
+        if !any {
+            roles = roles.push(text("Nenhum cargo além de @todos.").size(13).color(MUTED));
+        }
+        col = col.push(roles);
+
+        // moderação
+        if !mine && outranks && my & (perm::KICK | perm::BAN) != 0 {
+            match f.confirm {
+                None => {
+                    let mut r = row![].spacing(8);
+                    if my & perm::KICK != 0 {
+                        r = r.push(
+                            button(row![icon(&ICONS.user_minus, 15.0, TEXT), text("Expulsar").size(13).font(MEDIUM)].spacing(6).align_y(Alignment::Center))
+                                .padding([8, 12])
+                                .style(btn_secondary)
+                                .on_press(Msg::G(GMsg::Ask(Some(false)))),
+                        );
+                    }
+                    if my & perm::BAN != 0 {
+                        r = r.push(
+                            button(row![icon(&ICONS.ban, 15.0, BAD), text("Banir").size(13).font(MEDIUM)].spacing(6).align_y(Alignment::Center))
+                                .padding([8, 12])
+                                .style(btn_danger)
+                                .on_press(Msg::G(GMsg::Ask(Some(true)))),
+                        );
+                    }
+                    col = col.push(column![text("MODERAÇÃO").size(11).font(SEMIBOLD).color(FAINT), r].spacing(8));
+                }
+                Some(ban) => {
+                    let mut c = column![
+                        text(if ban {
+                            format!("Banir {}? A pessoa sai e não consegue voltar, nem com convite.", m.nick)
+                        } else {
+                            format!("Expulsar {}? A pessoa sai, mas pode voltar com um convite.", m.nick)
+                        })
+                        .size(14),
+                        text_input("Motivo (aparece no registro de auditoria)", &f.reason)
+                            .on_input(|s| Msg::G(GMsg::Reason(s)))
+                            .on_submit(Msg::G(GMsg::Confirm))
+                            .padding([9, 12])
+                            .size(14)
+                            .style(input),
+                    ]
+                    .spacing(10);
+                    if ban {
+                        c = c.push(
+                            row![
+                                toggler(f.purge).on_toggle(|v| Msg::G(GMsg::Purge(v))).size(18),
+                                text("Apagar também todas as mensagens dela").size(13),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        );
+                    }
+                    c = c.push(
+                        row![
+                            space::horizontal(),
+                            button(text("Cancelar").size(13)).padding([8, 14]).style(btn_secondary).on_press(Msg::G(GMsg::Ask(None))),
+                            button(text(if ban { "Banir" } else { "Expulsar" }).size(13).font(SEMIBOLD))
+                                .padding([8, 14])
+                                .style(btn_danger)
+                                .on_press(Msg::G(GMsg::Confirm)),
+                        ]
+                        .spacing(8),
+                    );
+                    col = col.push(container(c).padding(14).style(card));
+                }
+            }
+        }
+        if let Some(e) = &f.error {
+            col = col.push(text(e.clone()).size(13).color(BAD));
+        }
+        modal_frame("Membro", col.into(), 480.0)
+    }
+
+    fn settings_view<'a>(&'a self, st: &'a Settings) -> Element<'a, Msg> {
+        let Some(s) = self.state(&st.guild) else { return space().into() };
+        let me = self.me();
+        let my = me.map(|u| s.perms(&u)).unwrap_or(0);
+        let tab = |label: &'static str, ic: &iced::widget::svg::Handle, t: STab| {
+            button(row![icon(ic, 16.0, if st.tab == t { TEXT } else { MUTED }), text(label).size(14).font(MEDIUM)].spacing(10).align_y(Alignment::Center))
+                .width(Length::Fill)
+                .padding([8, 10])
+                .style(btn_item(st.tab == t))
+                .on_press(Msg::G(GMsg::Tab(t)))
+        };
+        let nav = column![
+            text(s.name.to_uppercase()).size(11).font(SEMIBOLD).color(FAINT).wrapping(text::Wrapping::None),
+            space().height(4),
+            tab("Visão geral", &ICONS.settings, STab::Overview),
+            tab("Cargos", &ICONS.shield, STab::Roles),
+            tab("Membros", &ICONS.users, STab::Members),
+            tab("Convites", &ICONS.link, STab::Invites),
+            tab("Banimentos", &ICONS.ban, STab::Bans),
+            tab("Registro", &ICONS.scroll, STab::Audit),
+        ]
+        .spacing(2)
+        .width(190);
+
+        let content: Element<_> = match st.tab {
+            STab::Overview => self.tab_overview(s, st, my),
+            STab::Roles => self.tab_roles(s, st, my),
+            STab::Members => self.tab_members(s, my),
+            STab::Invites => self.tab_invites(s, my),
+            STab::Bans => self.tab_bans(s, my),
+            STab::Audit => self.tab_audit(s),
+        };
+        let msg: Element<_> = match &st.msg {
+            Some(Ok(t)) => text(t.clone()).size(13).color(GOOD).into(),
+            Some(Err(t)) => text(t.clone()).size(13).color(BAD).into(),
+            None => space().into(),
+        };
+        let body = row![
+            container(nav).padding(iced::Padding { right: 14.0, ..Default::default() }),
+            container(space().width(1)).height(Length::Fill).style(bg(LINE)),
+            container(column![scrollable(container(content).padding(iced::Padding { right: 12.0, ..Default::default() })).style(scroll).height(Length::Fill), msg].spacing(8))
+                .padding(iced::Padding { left: 18.0, ..Default::default() })
+                .width(Length::Fill),
+        ]
+        .height(520);
+        modal_frame("Configurações da guilda", body.into(), 900.0)
+    }
+
+    fn tab_overview<'a>(&'a self, s: &'a GuildState, st: &'a Settings, my: u64) -> Element<'a, Msg> {
+        let can = my & perm::MANAGE_SERVER != 0;
+        let face: Element<_> = match &st.icon_handle {
+            Some(h) => image(h.clone()).width(88).height(88).border_radius(24.0).into(),
+            None => container(text(s.name.chars().next().unwrap_or('?').to_uppercase().to_string()).size(34).font(BOLD))
+                .center(88)
+                .style(panel(CARD2, 24.0))
+                .into(),
+        };
+        let mut col = column![
+            text("Visão geral").size(18).font(SEMIBOLD),
+            row![
+                face,
+                column![
+                    text("NOME DA GUILDA").size(11).font(SEMIBOLD).color(FAINT),
+                    text_input("Nome", &st.name)
+                        .on_input_maybe(can.then_some(|v| Msg::G(GMsg::GName(v))))
+                        .padding([10, 12])
+                        .size(15)
+                        .style(input),
+                    row![
+                        button(text("Trocar ícone").size(13).font(MEDIUM))
+                            .padding([7, 12])
+                            .style(btn_secondary)
+                            .on_press_maybe(can.then_some(Msg::G(GMsg::GIconPick))),
+                        space::horizontal(),
+                        button(text("Salvar").size(14).font(SEMIBOLD))
+                            .padding([8, 18])
+                            .style(btn_primary)
+                            .on_press_maybe(can.then_some(Msg::G(GMsg::GSaveMeta))),
+                    ]
+                    .spacing(8),
+                ]
+                .spacing(8)
+                .width(Length::Fill)
+            ]
+            .spacing(20)
+            .align_y(Alignment::Center),
+            container(space().height(1)).width(Length::Fill).style(bg(LINE)),
+            row![
+                column![
+                    text(format!("Dono: {}", s.owner.map(|o| s.name_of(&o)).unwrap_or_default())).size(14).font(MEDIUM),
+                    text(format!("Fundada {} · {} membros · {} canais", ui::fmt_time(s.created), s.members.len(), s.channels.len()))
+                        .size(12)
+                        .color(MUTED),
+                ]
+                .spacing(3),
+            ],
+            text("Como funciona: cada membro guarda a guilda inteira (canais, cargos, mensagens) e repassa para quem estiver online. Toda ação é assinada por quem fez; quem não tem permissão até pode tentar, mas os outros PCs ignoram.")
+                .size(12)
+                .color(FAINT),
+        ]
+        .spacing(16);
+        if !can {
+            col = col.push(text("Só quem tem \"Gerenciar guilda\" muda nome e ícone.").size(12).color(MUTED));
+        }
+        if me_owner(self, s) {
+            col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE))).push(
+                row![
+                    column![
+                        text("Dissolver a guilda").size(14).font(SEMIBOLD).color(BAD),
+                        text("Acaba com a guilda para todo mundo. Não dá para desfazer.").size(12).color(MUTED)
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(text("Dissolver").size(13)).padding([8, 14]).style(btn_danger).on_press(Msg::G(GMsg::Leave(s.id, true))),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+        col.into()
+    }
+
+    fn tab_roles<'a>(&'a self, s: &'a GuildState, st: &'a Settings, my: u64) -> Element<'a, Msg> {
+        let can = my & perm::MANAGE_ROLES != 0;
+        let me = self.me();
+        let owner = me.is_some_and(|u| s.is_owner(&u));
+        let my_top = me.map(|u| s.top(&u)).unwrap_or(-1);
+        let mut list = Column::new().spacing(4);
+        let n = s.roles.len();
+        for (i, r) in s.roles.iter().enumerate() {
+            let sel = st.role.as_ref().is_some_and(|f| f.id == Some(r.id));
+            let count = if r.id == guild::EVERYONE { s.members.len() } else { s.members.values().filter(|m| m.roles.contains(&r.id)).count() };
+            let swatch = container(space()).width(12).height(12).style(dot(if r.color == 0 { MUTED } else { rgb(r.color) }, CARD));
+            let mut line = row![
+                swatch,
+                text(r.name.clone()).size(14).font(MEDIUM).width(Length::Fill).wrapping(text::Wrapping::None),
+                text(count.to_string()).size(12).color(FAINT),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+            let movable = can && r.id != guild::EVERYONE && (owner || r.position < my_top);
+            if movable {
+                line = line
+                    .push(button(icon(&ICONS.arrow_up, 13.0, if i > 0 { MUTED } else { LINE2 })).padding(3).style(btn_ghost).on_press_maybe((i > 0).then_some(Msg::G(GMsg::RoleMove(r.id, true)))))
+                    .push(
+                        button(icon(&ICONS.arrow_down, 13.0, if i + 2 < n { MUTED } else { LINE2 }))
+                            .padding(3)
+                            .style(btn_ghost)
+                            .on_press_maybe((i + 2 < n).then_some(Msg::G(GMsg::RoleMove(r.id, false)))),
+                    );
+            }
+            list = list.push(button(line).width(Length::Fill).padding([8, 10]).style(btn_item(sel)).on_press(Msg::G(GMsg::RoleSel(Some(r.id)))));
+        }
+        let left = column![
+            row![
+                text("Cargos").size(18).font(SEMIBOLD).width(Length::Fill),
+                button(row![icon(&ICONS.plus, 14.0, ACCENT_INK), text("Criar").size(13).font(SEMIBOLD)].spacing(4).align_y(Alignment::Center))
+                    .padding([6, 10])
+                    .style(btn_primary)
+                    .on_press_maybe(can.then_some(Msg::G(GMsg::RoleNew))),
+            ]
+            .align_y(Alignment::Center),
+            text("Quem tem cargo mais alto manda em quem está abaixo.").size(12).color(FAINT),
+            list
+        ]
+        .spacing(10)
+        .width(270);
+
+        let right: Element<_> = match &st.role {
+            None => container(text("Escolha um cargo para ver e editar as permissões.").size(13).color(MUTED)).padding(20).into(),
+            Some(f) => {
+                let everyone = f.id == Some(guild::EVERYONE);
+                let pos = f.id.and_then(|id| s.role(&id)).map(|r| r.position).unwrap_or(0);
+                let editable = can && (owner || everyone || f.id.is_none() || pos < my_top);
+                let mut col = Column::new().spacing(10);
+                col = col.push(text("NOME").size(11).font(SEMIBOLD).color(FAINT));
+                col = col.push(
+                    text_input("Nome do cargo", &f.name)
+                        .on_input_maybe((editable && !everyone).then_some(|v| Msg::G(GMsg::RoleName(v))))
+                        .padding([9, 12])
+                        .size(14)
+                        .style(input),
+                );
+                if !everyone {
+                    col = col.push(text("COR").size(11).font(SEMIBOLD).color(FAINT));
+                    let mut colors = row![].spacing(6);
+                    for c in COLORS {
+                        let selected = f.color == *c;
+                        let sw = container(if *c == 0 { text("–").size(12).color(MUTED) } else { text("") })
+                            .center(22)
+                            .style(move |_| container::Style {
+                                background: Some(if *c == 0 { CARD2 } else { rgb(*c) }.into()),
+                                border: iced::Border { radius: 11.0.into(), width: if selected { 2.0 } else { 0.0 }, color: TEXT },
+                                ..Default::default()
+                            });
+                        colors = colors.push(
+                            button(sw).padding(0).style(|_, _| button::Style::default()).on_press_maybe(editable.then_some(Msg::G(GMsg::RoleColor(*c)))),
+                        );
+                    }
+                    col = col.push(colors);
+                }
+                col = col.push(text("PERMISSÕES").size(11).font(SEMIBOLD).color(FAINT));
+                for (bit, name, desc) in perm::LIST {
+                    let on = f.perms & bit != 0;
+                    // só dá para conceder o que se tem (exceto dono/admin)
+                    let grantable = editable && (owner || my & perm::ADMIN != 0 || my & bit != 0);
+                    let b = *bit;
+                    col = col.push(
+                        container(
+                            row![
+                                column![text(*name).size(14).font(MEDIUM), text(*desc).size(11).color(MUTED)].spacing(1).width(Length::Fill),
+                                toggler(on).on_toggle_maybe(grantable.then_some(move |v| Msg::G(GMsg::RolePerm(b, v)))).size(18),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 10])
+                        .style(panel(CARD2, 8.0)),
+                    );
+                }
+                let mut actions = row![].spacing(8);
+                if let Some(id) = f.id
+                    && !everyone
+                {
+                    actions = actions.push(button(text("Apagar cargo").size(13)).padding([8, 12]).style(btn_danger).on_press_maybe(editable.then_some(Msg::G(GMsg::RoleDelete(id)))));
+                }
+                actions = actions.push(space::horizontal()).push(
+                    button(text("Salvar cargo").size(14).font(SEMIBOLD)).padding([8, 16]).style(btn_primary).on_press_maybe(editable.then_some(Msg::G(GMsg::RoleSave))),
+                );
+                col = col.push(actions);
+                col.into()
+            }
+        };
+        row![left, container(right).width(Length::Fill)].spacing(20).into()
+    }
+
+    fn tab_members<'a>(&'a self, s: &'a GuildState, _my: u64) -> Element<'a, Msg> {
+        let me = self.me();
+        let mut col = column![text(format!("Membros — {}", s.members.len())).size(18).font(SEMIBOLD)].spacing(6);
+        for m in guild::sorted_members(s) {
+            let av = if Some(m.user) == me { self.me_avatar.as_ref() } else { self.mavatars.get(&m.user).map(|a| &a.1) };
+            let online = Some(m.user) == me || self.node.as_ref().is_some_and(|n| n.is_online(&m.user));
+            let mut chips = row![].spacing(4);
+            for r in s.roles.iter().filter(|r| r.id != guild::EVERYONE && m.roles.contains(&r.id)).take(3) {
+                chips = chips.push(container(text(r.name.clone()).size(11)).padding([2, 8]).style(chip(if r.color == 0 { MUTED } else { rgb(r.color) })));
+            }
+            let mut line = row![
+                avatar_presence(av, &m.nick, &m.user, 34.0, online, CARD),
+                column![
+                    text(m.nick.clone()).size(14).font(MEDIUM).color(s.color(&m.user).map(rgb).unwrap_or(TEXT)),
+                    text(format!("desde {}", ui::fmt_time(m.joined))).size(11).color(FAINT)
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+                chips,
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+            if s.is_owner(&m.user) {
+                line = line.push(icon(&ICONS.crown, 15.0, ACCENT));
+            }
+            col = col.push(button(line).width(Length::Fill).padding([8, 10]).style(btn_item(false)).on_press(Msg::G(GMsg::Member(s.id, m.user))));
+        }
+        col.into()
+    }
+
+    fn tab_invites<'a>(&'a self, s: &'a GuildState, my: u64) -> Element<'a, Msg> {
+        let me = self.me();
+        let now = carillon_core::store::now_ms();
+        let mut invites: Vec<&guild::InviteInfo> = s.invites.values().filter(|i| !i.revoked && (i.expires == 0 || i.expires > now)).collect();
+        invites.sort_by_key(|i| std::cmp::Reverse(i.created));
+        let mut col = column![
+            row![
+                text("Convites ativos").size(18).font(SEMIBOLD).width(Length::Fill),
+                button(row![icon(&ICONS.plus, 14.0, ACCENT_INK), text("Criar convite").size(13).font(SEMIBOLD)].spacing(4).align_y(Alignment::Center))
+                    .padding([6, 10])
+                    .style(btn_primary)
+                    .on_press_maybe((my & perm::CREATE_INVITE != 0).then_some(Msg::G(GMsg::Invite(s.id)))),
+            ]
+            .align_y(Alignment::Center)
+        ]
+        .spacing(8);
+        if invites.is_empty() {
+            col = col.push(text("Nenhum convite ativo.").size(13).color(MUTED));
+        }
+        for i in invites {
+            let exp = if i.expires == 0 { "não expira".to_string() } else { format!("expira {}", ui::fmt_time(i.expires)) };
+            let mut line = row![
+                icon(&ICONS.link, 16.0, ACCENT),
+                column![
+                    text(format!("de {}", s.name_of(&i.by))).size(14).font(MEDIUM),
+                    text(format!("criado {} · {exp}", ui::fmt_time(i.created))).size(11).color(FAINT)
+                ]
+                .spacing(1)
+                .width(Length::Fill),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+            if Some(i.by) == me
+                && let Some(code) = self.node.as_ref().and_then(|n| n.invite_code_for(&s.id, &i.id))
+            {
+                line = line.push(button(text("Copiar").size(12)).padding([6, 10]).style(btn_secondary).on_press(Msg::G(GMsg::Copy(code))));
+            }
+            if Some(i.by) == me || my & perm::MANAGE_SERVER != 0 {
+                line = line.push(button(text("Revogar").size(12)).padding([6, 10]).style(btn_danger).on_press(Msg::G(GMsg::RevokeInvite(s.id, i.id))));
+            }
+            col = col.push(container(line).padding([8, 12]).style(panel(CARD2, 8.0)));
+        }
+        col.into()
+    }
+
+    fn tab_bans<'a>(&'a self, s: &'a GuildState, my: u64) -> Element<'a, Msg> {
+        let mut col = column![text(format!("Banimentos — {}", s.bans.len())).size(18).font(SEMIBOLD)].spacing(8);
+        if s.bans.is_empty() {
+            col = col.push(text("Ninguém banido. Que paz.").size(13).color(MUTED));
+        }
+        let mut bans: Vec<(&EndpointId, &guild::Ban)> = s.bans.iter().collect();
+        bans.sort_by_key(|(_, b)| std::cmp::Reverse(b.ts));
+        for (u, b) in bans {
+            let reason = if b.reason.is_empty() { "sem motivo".to_string() } else { b.reason.clone() };
+            col = col.push(
+                container(
+                    row![
+                        icon(&ICONS.ban, 16.0, BAD),
+                        column![
+                            text(b.nick.clone()).size(14).font(MEDIUM),
+                            text(format!("por {} {} · {reason}", s.name_of(&b.by), ui::fmt_time(b.ts))).size(11).color(FAINT)
+                        ]
+                        .spacing(1)
+                        .width(Length::Fill),
+                        button(text("Desbanir").size(12))
+                            .padding([6, 10])
+                            .style(btn_secondary)
+                            .on_press_maybe((my & perm::BAN != 0).then_some(Msg::G(GMsg::Unban(s.id, *u)))),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding([8, 12])
+                .style(panel(CARD2, 8.0)),
+            );
+        }
+        col.into()
+    }
+
+    fn tab_audit<'a>(&'a self, s: &'a GuildState) -> Element<'a, Msg> {
+        let mut col = column![
+            text("Registro de auditoria").size(18).font(SEMIBOLD),
+            text("Tudo que muda a guilda fica aqui, assinado por quem fez. Ninguém consegue apagar.").size(12).color(FAINT),
+        ]
+        .spacing(6);
+        for e in s.audit.iter().rev().take(200) {
+            let actor = s.name_of(&e.actor);
+            let av = self.mavatars.get(&e.actor).map(|a| &a.1);
+            let line = if e.text.starts_with(&actor) { e.text.clone() } else { format!("{actor} {}", e.text) };
+            col = col.push(
+                row![
+                    avatar(av, &actor, &e.actor, 26.0),
+                    text(line).size(13).width(Length::Fill),
+                    text(ui::fmt_time(e.ts)).size(11).color(FAINT)
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+        col.into()
+    }
+}
+
+fn me_owner(app: &App, s: &GuildState) -> bool {
+    app.node.as_ref().and_then(|n| n.user_id()).is_some_and(|u| s.is_owner(&u))
+}
+
+fn center<'a>(e: impl Into<Element<'a, Msg>>) -> iced::widget::Container<'a, Msg> {
+    container(e).center(Length::Fill)
+}
+
+/// Cartão de modal com título e X.
+fn modal_frame<'a>(title: &'a str, body: Element<'a, Msg>, width: f32) -> Element<'a, Msg> {
+    container(
+        column![
+            row![
+                text(title).size(20).font(SEMIBOLD).width(Length::Fill),
+                button(icon(&ICONS.x, 18.0, MUTED)).padding(6).style(btn_ghost).on_press(Msg::CloseModal),
+            ]
+            .align_y(Alignment::Center),
+            body,
+        ]
+        .spacing(18),
+    )
+    .padding(24)
+    .width(width)
+    .style(modal_card)
+    .into()
+}

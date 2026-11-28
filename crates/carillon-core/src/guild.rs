@@ -932,10 +932,13 @@ impl Store {
     }
 
     /// Eventos que quem tem `have` ainda não tem (em ordem de tempo).
-    pub fn guild_missing(&self, g: &GuildId, have: &[([u8; 32], u64)]) -> Result<Vec<Signed>> {
+    /// `control_only`: só eventos de controle (para ex-membros saberem que saíram).
+    pub fn guild_missing(&self, g: &GuildId, have: &[([u8; 32], u64)], control_only: bool) -> Result<Vec<Signed>> {
         let have: HashMap<[u8; 32], u64> = have.iter().copied().collect();
         let db = self.db();
-        let mut st = db.prepare("SELECT device, seq, body, sig FROM gevents WHERE guild = ?1 ORDER BY ts, device, seq")?;
+        let cond = if control_only { "AND control = 1" } else { "" };
+        let mut st =
+            db.prepare(&format!("SELECT device, seq, body, sig FROM gevents WHERE guild = ?1 {cond} ORDER BY ts, device, seq"))?;
         let rows = st.query_map([g.as_slice()], |r| {
             Ok((arr::<32>(r.get(0)?)?, r.get::<_, i64>(1)? as u64, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?))
         })?;

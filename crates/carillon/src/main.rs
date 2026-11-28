@@ -2,6 +2,7 @@
 //! Carillon: amigos, mensagens e arquivos de PC para PC.
 
 mod account;
+mod guild_ui;
 mod style;
 mod ui;
 mod update;
@@ -9,8 +10,11 @@ mod update;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
+
+use carillon_core::guild::{ChannelId, GuildId, GuildMsg, GuildState};
 
 use carillon_core::{Config, EndpointId, Event, Friend, FriendState, Message, MsgId, MsgStatus, Node, is_image};
 use iced::{
@@ -73,6 +77,7 @@ enum Tab {
 enum View {
     Friends(Tab),
     Dm(EndpointId),
+    Channel(GuildId, ChannelId),
 }
 
 #[derive(Debug, Clone)]
@@ -156,6 +161,7 @@ enum Msg {
     UpdProgress(update::Progress),
     UpdRestart,
     SetAutoUpdate(bool),
+    G(guild_ui::GMsg),
 }
 
 /// O que havia na área de transferência no Ctrl+V.
@@ -220,6 +226,7 @@ enum Modal {
     Settings(Draft),
     Account(Box<account::AccountFlow>),
     ConfirmRemove(EndpointId),
+    Guild(guild_ui::GModal),
 }
 
 #[derive(Default)]
@@ -250,6 +257,17 @@ struct App {
     focused: bool,
 
     modal: Option<Modal>,
+    guilds: Vec<Arc<GuildState>>,
+    gunread: HashMap<GuildId, HashMap<ChannelId, u32>>,
+    last_channel: HashMap<GuildId, ChannelId>,
+    gmessages: Vec<GuildMsg>,
+    gtyping: HashMap<(GuildId, ChannelId, EndpointId), Instant>,
+    icons: HashMap<GuildId, (usize, image::Handle)>,
+    mavatars: HashMap<EndpointId, (usize, image::Handle)>,
+    guild_menu: bool,
+    hide_members: bool,
+    /// Mensagem de guilda sendo editada no compositor.
+    editing: Option<MsgId>,
     upd: Option<update::State>,
     upd_manual: bool,
     toasts: Vec<Toast>,
@@ -349,6 +367,9 @@ impl App {
     }
 
     fn reload_messages(&mut self) {
+        if matches!(self.view, Some(View::Channel(..))) {
+            return self.reload_gmessages();
+        }
         let (Some(n), Some(View::Dm(peer))) = (&self.node, self.view) else { return };
         self.messages = n.messages(&peer, 400);
         for m in &self.messages {
@@ -424,7 +445,12 @@ impl App {
         }
         self.view = Some(v);
         self.hovered = None;
+        if !matches!(v, View::Channel(..)) {
+            self.guild_menu = false;
+            self.editing = None;
+        }
         match v {
+            View::Channel(g, ch) => self.opened_channel(g, ch),
             View::Dm(peer) => {
                 if let Some(n) = &self.node {
                     n.mark_read(&peer);
@@ -488,6 +514,7 @@ impl App {
                 let onboarded = node.onboarded();
                 self.node = Some(node);
                 self.reload_friends();
+                self.reload_guilds();
                 let start = match std::env::var("CARILLON_START_VIEW").as_deref() {
                     Ok("add") => View::Friends(Tab::Add),
                     Ok("all") => View::Friends(Tab::All),
@@ -515,6 +542,12 @@ impl App {
                     self.modal = Some(Modal::Settings(self.draft()));
                 }
                 let mut open = self.open_view(start);
+                if let Ok(v) = std::env::var("CARILLON_START_VIEW")
+                    && v.starts_with("guild")
+                    && let Some(t) = self.guild_start_view(&v)
+                {
+                    open = t;
+                }
                 if update::enabled() {
                     open = Task::batch([
                         open,
@@ -596,6 +629,7 @@ impl App {
                 Task::none()
             }
             Msg::UpdRestart => self.relaunch(),
+            Msg::G(m) => self.update_guild(m),
             Msg::SetAutoUpdate(v) => {
                 if let Some(n) = &self.node {
                     let _ = n.set_flag("auto_update", v);
@@ -609,6 +643,7 @@ impl App {
             Msg::Node(e) => self.on_event(e),
             Msg::Tick => {
                 self.typing.retain(|_, t| t.elapsed() < Duration::from_secs(6));
+                self.gtyping.retain(|_, t| t.elapsed() < Duration::from_secs(6));
                 self.toasts.retain(|t| t.danger || t.at.elapsed() < Duration::from_secs(6));
                 if let (Some(n), Some(View::Dm(p))) = (&self.node, self.view) {
                     self.path = n.path_info(&p);
@@ -625,8 +660,13 @@ impl App {
                 match e {
                     window::Event::Focused => {
                         self.focused = true;
-                        if let (Some(n), Some(View::Dm(p))) = (&self.node, self.view) {
-                            n.mark_read(&p);
+                        match (&self.node, self.view) {
+                            (Some(n), Some(View::Dm(p))) => n.mark_read(&p),
+                            (Some(n), Some(View::Channel(g, c))) => {
+                                n.mark_channel_read(&g, &c);
+                                self.gunread.insert(g, n.guild_unread(&g));
+                            }
+                            _ => {}
                         }
                     }
                     window::Event::Unfocused => self.focused = false,
@@ -712,15 +752,51 @@ impl App {
             }
 
             Msg::Composer(s) => {
-                if let (Some(n), Some(View::Dm(p))) = (&self.node, self.view)
+                if let Some(n) = &self.node
                     && !s.is_empty()
                 {
-                    n.typing(&p);
+                    match self.view {
+                        Some(View::Dm(p)) => n.typing(&p),
+                        Some(View::Channel(g, c)) if self.editing.is_none() => n.guild_typing(&g, &c),
+                        _ => {}
+                    }
                 }
                 self.composer = s;
                 Task::none()
             }
             Msg::Send => {
+                if let (Some(n), Some(View::Channel(g, ch))) = (self.node.clone(), self.view) {
+                    if let Some(id) = self.editing {
+                        match n.guild_edit(&g, &id, &self.composer) {
+                            Ok(()) => {
+                                self.editing = None;
+                                self.composer.clear();
+                            }
+                            Err(e) => self.toast(format!("{e:#}")),
+                        }
+                        return Task::none();
+                    }
+                    if !self.attachments.is_empty() {
+                        let files: Vec<PathBuf> = self.attachments.drain(..).map(|a| a.path).collect();
+                        let caption = std::mem::take(&mut self.composer);
+                        return Task::future(async move {
+                            for (i, path) in files.into_iter().enumerate() {
+                                let cap = if i == 0 { caption.as_str() } else { "" };
+                                n.guild_send_file(&g, &ch, path, cap).await.map_err(|e| format!("{e:#}"))?;
+                            }
+                            Ok(())
+                        })
+                        .map(Msg::Sent);
+                    }
+                    if self.composer.trim().is_empty() {
+                        return Task::none();
+                    }
+                    match n.guild_send(&g, &ch, &self.composer, None) {
+                        Ok(_) => self.composer.clear(),
+                        Err(e) => self.toast(format!("{e:#}")),
+                    }
+                    return Task::none();
+                }
                 let (Some(n), Some(View::Dm(p))) = (self.node.clone(), self.view) else { return Task::none() };
                 if !self.attachments.is_empty() {
                     // Arquivos em ordem; o texto vira legenda do primeiro.
@@ -745,7 +821,7 @@ impl App {
                 Task::none()
             }
             Msg::PasteKey => {
-                let (Some(n), Some(View::Dm(_))) = (&self.node, self.view) else { return Task::none() };
+                let (Some(n), Some(View::Dm(_) | View::Channel(..))) = (&self.node, self.view) else { return Task::none() };
                 if self.modal.is_some() {
                     return Task::none();
                 }
@@ -792,6 +868,10 @@ impl App {
                 if self.modal.is_some() {
                     return self.update(Msg::CloseModal);
                 }
+                if self.editing.take().is_some() {
+                    self.composer.clear();
+                }
+                self.guild_menu = false;
                 while let Some(a) = self.attachments.pop() {
                     if a.temporary {
                         let _ = std::fs::remove_file(&a.path);
@@ -809,7 +889,7 @@ impl App {
             })
             .map(Msg::Picked),
             Msg::Picked(paths) => {
-                if !matches!(self.view, Some(View::Dm(_))) {
+                if !matches!(self.view, Some(View::Dm(_) | View::Channel(..))) {
                     if !paths.is_empty() {
                         self.toast("Abra uma conversa para enviar arquivos.");
                     }
@@ -835,10 +915,14 @@ impl App {
                 Task::none()
             }
             Msg::Delete(id) => {
-                if let Some(n) = &self.node
-                    && let Err(e) = n.delete_message(&id)
-                {
-                    self.toast(format!("{e:#}"));
+                if let Some(n) = &self.node {
+                    let res = match self.view {
+                        Some(View::Channel(g, _)) => n.guild_delete(&g, &id),
+                        _ => n.delete_message(&id),
+                    };
+                    if let Err(e) = res {
+                        self.toast(format!("{e:#}"));
+                    }
                 }
                 Task::none()
             }
@@ -1123,6 +1207,11 @@ impl App {
             Event::Notice(s) => self.toast(s),
             Event::Security(s) => self.alert(s),
             Event::Account => self.reload_friends(),
+            e @ (Event::Guild { .. }
+            | Event::GuildMessage { .. }
+            | Event::GuildTyping { .. }
+            | Event::Joined(_)
+            | Event::GuildGone { .. }) => return self.on_guild_event(e),
             Event::History { peer, count } => {
                 if count > 0 {
                     let nick = self.friend(&peer).map(|f| f.nick.clone()).unwrap_or_default();
@@ -1145,17 +1234,26 @@ impl App {
         }
         let body = row![self.rail(), self.sidebar(), self.main()].height(Length::Fill);
         let mut layers = stack![body].width(Length::Fill).height(Length::Fill);
+        let drop_target = match self.view {
+            Some(View::Dm(p)) => Some((
+                format!("Solte para enviar a {}", self.friend(&p).map(|f| f.nick.as_str()).unwrap_or("")),
+                "Os arquivos vão direto do seu PC para o dele.",
+            )),
+            Some(View::Channel(g, c)) => self.state(&g).and_then(|s| s.channels.iter().find(|x| x.id == c)).map(|c| {
+                (format!("Solte para enviar em #{}", c.name), "Quem quiser baixa direto de você (ou de quem já baixou).")
+            }),
+            _ => None,
+        };
         if self.dragging
-            && let Some(View::Dm(p)) = self.view
+            && let Some((title, sub)) = drop_target
         {
-            let nick = self.friend(&p).map(|f| f.nick.as_str()).unwrap_or("");
             layers = layers.push(
                 container(
                     container(
                         column![
                             icon(&ICONS.paperclip, 40.0, ACCENT),
-                            text(format!("Solte para enviar a {nick}")).size(20).font(SEMIBOLD),
-                            text("Os arquivos vão direto do seu PC para o dele.").size(13).color(MUTED),
+                            text(title).size(20).font(SEMIBOLD),
+                            text(sub).size(13).color(MUTED),
                         ]
                         .spacing(10)
                         .align_x(Alignment::Center),
@@ -1202,7 +1300,7 @@ impl App {
         let home = tooltip(
             button(center(ui::logo(30.0)).width(48).height(48))
                 .padding(0)
-                .style(btn_rail(true))
+                .style(btn_rail(!matches!(self.view, Some(View::Channel(..)))))
                 .on_press(Msg::Open(View::Friends(Tab::Online))),
             container(text("Mensagens diretas").size(13)).padding([6, 10]).style(toast),
             tooltip::Position::Right,
@@ -1210,26 +1308,23 @@ impl App {
         let add_server = tooltip(
             button(center(icon(&ICONS.plus, 22.0, GOOD)).width(48).height(48))
                 .padding(0)
-                .style(btn_rail(false)),
-            container(
-                column![
-                    text("Servidores").size(13).font(SEMIBOLD),
-                    text("Chegam na próxima fase").size(12).color(MUTED)
-                ]
-                .spacing(2),
-            )
-            .padding([6, 10])
-            .style(toast),
+                .style(btn_rail(false))
+                .on_press(Msg::G(guild_ui::GMsg::OpenAdd)),
+            container(text("Fundar ou entrar numa guilda").size(13)).padding([6, 10]).style(toast),
             tooltip::Position::Right,
         );
         container(
-            column![
-                home,
-                container(space().height(2)).width(32).style(bg(LINE2)),
-                add_server
-            ]
-            .spacing(10)
-            .align_x(Alignment::Center),
+            scrollable(
+                column![
+                    home,
+                    container(space().height(2)).width(32).style(bg(LINE2)),
+                    self.rail_guilds(),
+                    add_server
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center),
+            )
+            .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(0).scroller_width(0))),
         )
         .padding([12, 12])
         .height(Length::Fill)
@@ -1308,6 +1403,11 @@ impl App {
         ])
         .style(scroll)
         .height(Length::Fill);
+
+        let (header, list): (Element<_>, Element<_>) = match self.view {
+            Some(View::Channel(g, c)) => self.guild_sidebar(g, c),
+            _ => (header.into(), list.into()),
+        };
 
         // painel do usuário
         let net = match (self.relay, self.node.as_ref().is_some_and(|n| n.no_relay())) {
@@ -1405,6 +1505,7 @@ impl App {
                 None => self.friends_view(Tab::All),
             },
             Some(View::Friends(t)) => self.friends_view(t),
+            Some(View::Channel(g, c)) => self.channel_view(g, c),
             None => space().into(),
         };
         container(content).width(Length::Fill).height(Length::Fill).style(bg(MAIN)).into()
@@ -1699,7 +1800,24 @@ impl App {
         } else {
             format!("Escrever para {} (entrega quando ficar online)", f.nick)
         };
-        let can_send = !self.composer.trim().is_empty() || !self.attachments.is_empty();
+        let composer = self.composer_box(placeholder, true);
+
+        column![
+            header,
+            log,
+            container(column![composer, container(typing).padding([3, 6])].spacing(2)).padding(iced::Padding {
+                top: 0.0,
+                bottom: 6.0,
+                left: 18.0,
+                right: 18.0
+            })
+        ]
+        .into()
+    }
+
+    /// Caixa de mensagem com bandeja de anexos (conversas e canais).
+    fn composer_box(&self, placeholder: String, enabled: bool) -> Element<'_, Msg> {
+        let can_send = enabled && (!self.composer.trim().is_empty() || !self.attachments.is_empty());
         let placeholder = if self.attachments.is_empty() {
             placeholder
         } else {
@@ -1738,18 +1856,18 @@ impl App {
                 .style(scroll)
                 .into()
         };
-        let composer = container(
+        container(
             column![
             tray,
             row![
                 tooltip(
-                    button(icon(&ICONS.paperclip, 20.0, MUTED)).padding(8).style(btn_ghost).on_press(Msg::Attach),
+                    button(icon(&ICONS.paperclip, 20.0, MUTED)).padding(8).style(btn_ghost).on_press_maybe(enabled.then_some(Msg::Attach)),
                     container(text("Enviar arquivo (ou arraste para a janela, ou Ctrl+V)").size(12)).padding([5, 9]).style(toast),
                     tooltip::Position::Top,
                 ),
                 text_input(&placeholder, &self.composer)
                     .id(COMPOSER)
-                    .on_input(Msg::Composer)
+                    .on_input_maybe(enabled.then_some(Msg::Composer))
                     .on_submit(Msg::Send)
                     .padding([10, 4])
                     .size(15)
@@ -1765,18 +1883,7 @@ impl App {
             .spacing(8),
         )
         .padding(if self.attachments.is_empty() { iced::Padding::from([4, 8]) } else { iced::Padding::from([10, 10]) })
-        .style(style::composer);
-
-        column![
-            header,
-            log,
-            container(column![composer, container(typing).padding([3, 6])].spacing(2)).padding(iced::Padding {
-                top: 0.0,
-                bottom: 6.0,
-                left: 18.0,
-                right: 18.0
-            })
-        ]
+        .style(style::composer)
         .into()
     }
 
@@ -1912,9 +2019,21 @@ impl App {
     }
 
     fn file_view<'a>(&'a self, m: &'a Message, file: &'a carillon_core::FileMeta) -> Element<'a, Msg> {
+        self.file_box(m.id, m.file_path.as_ref(), m.outgoing, self.online.contains(&m.peer), file)
+    }
+
+    /// Arquivo numa mensagem (conversa ou canal). `available`: quem tem está online.
+    fn file_box<'a>(
+        &'a self,
+        id: MsgId,
+        file_path: Option<&'a String>,
+        outgoing: bool,
+        available: bool,
+        file: &'a carillon_core::FileMeta,
+    ) -> Element<'a, Msg> {
         // imagem já disponível: mostra no chat
         if is_image(&file.name)
-            && let Some(p) = &m.file_path
+            && let Some(p) = file_path
             && let Some((h, w, hh)) = self.media.get(p)
         {
             let img = button(image(h.clone()).width(*w).height(*hh).border_radius(10.0))
@@ -1928,7 +2047,7 @@ impl App {
             )
             .padding([4, 8])
             .style(btn_ghost)
-            .on_press(Msg::SaveFile(m.id));
+            .on_press(Msg::SaveFile(id));
             return column![
                 img,
                 row![
@@ -1942,7 +2061,7 @@ impl App {
             .into();
         }
         let ic = if is_image(&file.name) { &ICONS.image } else { &ICONS.file };
-        let action: Element<_> = if let Some((done, total)) = self.progress.get(&m.id) {
+        let action: Element<_> = if let Some((done, total)) = self.progress.get(&id) {
             column![
                 progress_bar(0.0..=(*total as f32).max(1.0), *done as f32).girth(6).style(|_| progress_bar::Style {
                     background: LINE2.into(),
@@ -1954,8 +2073,8 @@ impl App {
             .spacing(4)
             .width(140)
             .into()
-        } else if m.outgoing {
-            match m.file_path.clone().map(PathBuf::from) {
+        } else if outgoing {
+            match file_path.cloned().map(PathBuf::from) {
                 Some(p) if p.exists() => button(text("Mostrar").size(13).font(MEDIUM))
                     .padding([6, 12])
                     .style(btn_secondary)
@@ -1964,9 +2083,7 @@ impl App {
                 _ => text("enviado").size(12).color(FAINT).into(),
             }
         } else {
-            let saved = m
-                .file_path
-                .as_ref()
+            let saved = file_path
                 .filter(|p| std::path::Path::new(p).exists())
                 .map(PathBuf::from)
                 .filter(|p| self.node.as_ref().is_some_and(|n| p.starts_with(n.downloads_dir())));
@@ -1977,7 +2094,7 @@ impl App {
                     .on_press(Msg::Reveal(p))
                     .into(),
                 None => {
-                    let online = self.online.contains(&m.peer);
+                    let online = available;
                     let b = button(
                         row![icon(&ICONS.download, 15.0, ACCENT_INK), text("Baixar").size(13).font(SEMIBOLD)]
                             .spacing(6)
@@ -1985,13 +2102,13 @@ impl App {
                     )
                     .padding([6, 12])
                     .style(btn_primary)
-                    .on_press_maybe(online.then_some(Msg::SaveFile(m.id)));
+                    .on_press_maybe(online.then_some(Msg::SaveFile(id)));
                     if online {
                         b.into()
                     } else {
                         tooltip(
                             b,
-                            container(text("Disponível quando o amigo estiver online").size(12))
+                            container(text("Disponível quando quem tem o arquivo estiver online").size(12))
                                 .padding([5, 9])
                                 .style(toast),
                             tooltip::Position::Top,
@@ -2034,6 +2151,7 @@ impl App {
                 None => space().into(),
             },
             Modal::Settings(d) => self.profile_form(d, false),
+            Modal::Guild(g) => self.guild_modal_view(g),
             Modal::ConfirmRemove(id) => {
                 let nick = self.friend(id).map(|f| f.nick.clone()).unwrap_or_default();
                 container(

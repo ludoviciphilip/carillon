@@ -486,12 +486,23 @@ impl Node {
         let st = &self.inner.store;
         match w {
             Wire::GuildSync { guild, have } => {
-                if !st.guild_joined(&guild).unwrap_or(false) || !self.guild(&guild).is_some_and(|x| x.is_member(&s.user)) {
+                let Some(state) = self.guild(&guild) else { return };
+                let member = state.is_member(&s.user);
+                // ex-membro: recebe só os eventos de controle (fica sabendo que saiu,
+                // foi expulso ou que a guilda acabou), nada de mensagens
+                if !member && !state.history.contains_key(&s.user) {
                     return;
                 }
-                let missing = st.guild_missing(&guild, &have).unwrap_or_default();
+                let missing = st.guild_missing(&guild, &have, !member).unwrap_or_default();
                 if !missing.is_empty() {
                     self.send_events(s, &guild, missing);
+                }
+                // o outro tem algo que eu não tenho? pede de volta
+                if member && st.guild_joined(&guild).unwrap_or(false) {
+                    let mine: HashMap<[u8; 32], u64> = st.guild_vector(&guild).unwrap_or_default().into_iter().collect();
+                    if have.iter().any(|(d, n)| mine.get(d).is_none_or(|m| n > m)) {
+                        let _ = s.tx.send(Wire::GuildSync { guild, have: mine.into_iter().collect() });
+                    }
                 }
             }
             Wire::GuildEvents { guild, events } => {
@@ -518,7 +529,7 @@ impl Node {
                 match reason {
                     None => {
                         self.inner.guests.lock().unwrap().entry(s.device).or_default().insert(guild);
-                        let all = st.guild_missing(&guild, &[]).unwrap_or_default();
+                        let all = st.guild_missing(&guild, &[], false).unwrap_or_default();
                         self.send_events(s, &guild, all);
                         let _ = s.tx.send(Wire::JoinReply { guild, ok: true, reason: String::new() });
                     }
@@ -682,6 +693,22 @@ impl Node {
             .collect();
         v.sort_by_key(|x| (x.user != m.author, std::cmp::Reverse(x.since)));
         v
+    }
+
+    /// Anti-entropia: de tempos em tempos compara com quem está conectado
+    /// (cobre eventos perdidos em quedas e corridas de entrada/saída).
+    pub(super) fn guild_resync(&self) {
+        let sessions: Vec<Session> = self.inner.sessions.lock().unwrap().values().filter(|s| s.alive()).cloned().collect();
+        for st in self.joined_states() {
+            let peers: Vec<&Session> = sessions.iter().filter(|s| st.is_member(&s.user) || st.history.contains_key(&s.user)).collect();
+            if peers.is_empty() {
+                continue;
+            }
+            let have = self.inner.store.guild_vector(&st.id).unwrap_or_default();
+            for s in peers {
+                let _ = s.tx.send(Wire::GuildSync { guild: st.id, have: have.clone() });
+            }
+        }
     }
 
     /// Entradas que ninguém respondeu.

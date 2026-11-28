@@ -33,6 +33,9 @@ icons! {
     copy => "copy", download => "download", file => "file", hash => "hash", bell => "bell",
     message => "message-circle", plus => "plus", trash => "trash-2", image => "image",
     search => "search", volume => "volume-2", pencil => "pencil",
+    chevron_down => "chevron-down", shield => "shield", crown => "crown", user_minus => "user-minus",
+    ban => "ban", link => "link", log_in => "log-in", log_out => "log-out", arrow_up => "arrow-up",
+    arrow_down => "arrow-down", scroll => "scroll-text", palette => "palette",
 }
 
 pub fn icon<'a>(h: &svg::Handle, size: f32, color: Color) -> Svg<'a> {

@@ -758,8 +758,13 @@ impl Node {
 
     async fn reconnect_loop(&self) {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let mut n: u64 = 0;
         loop {
             tick.tick().await;
+            n += 1;
+            if n % 3 == 0 {
+                self.guild_resync();
+            }
             if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }

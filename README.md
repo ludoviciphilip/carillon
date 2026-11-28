@@ -4,11 +4,11 @@ App de comunicação P2P no estilo Discord (amigos, servidores, chat, voz, víde
 tela e arquivos), 100% Rust, sem servidor central. Irmão do
 [Belfry](https://github.com/ludoviciphilip/belfry).
 
-![Conversa](docs/conversa.png)
+![Guilda](docs/guilda.png)
 
-| Boas-vindas | Frase de recuperação |
-|---|---|
-| ![](docs/boas-vindas.png) | ![](docs/frase.png) |
+| Cargos e permissões | Conversa direta | Frase de recuperação |
+|---|---|---|
+| ![](docs/cargos.png) | ![](docs/conversa.png) | ![](docs/frase.png) |
 
 **Downloads:** veja [Releases](https://github.com/ludoviciphilip/carillon/releases).
 
@@ -44,6 +44,29 @@ Sem servidor, a conta é uma chave. Desde o protocolo `carillon/2`:
 - Instalações da fase 1 (sem conta) ganham a frase na primeira abertura; as
   amizades antigas (guardadas pela chave do aparelho) migram para a conta
   quando o amigo conecta.
+
+## Guildas (fase 2)
+
+Os "servidores" do Discord, sem servidor nenhum:
+
+- Uma guilda é um **registro de eventos assinados** que todo membro guarda inteiro e
+  repassa para os outros (inundação com deduplicação + anti-entropia a cada 15 s).
+- O ID da guilda é o hash do evento de fundação: ninguém forja outra com o mesmo ID nem
+  troca o dono.
+- Estado (canais, cargos, membros, convites, banimentos) = eventos de controle aplicados
+  em ordem determinística `(ts, aparelho, seq)`; cada um só vale se o autor tinha
+  permissão naquele ponto. Mesmos eventos ⇒ mesmo estado em todo PC.
+- Cada aparelho numera seus eventos; sincronizar = trocar "até onde tenho de cada
+  aparelho" e mandar o resto. Ex-membros recebem só eventos de controle (ficam sabendo
+  que foram expulsos), nunca mensagens novas.
+- Convite `SRV…`: ID da guilda + convite + endereços de quem convidou (e de outros membros
+  online). Qualquer membro online atende quem chega.
+- Cargos com hierarquia (só se mexe em quem está abaixo), 12 permissões, @todos.
+  Moderação: apagar mensagem, expulsar, banir (opcionalmente apagando as mensagens),
+  desbanir, revogar convites. Registro de auditoria assinado.
+- Arquivos em canais: baixados de quem tiver (autor primeiro, depois outros membros).
+- Limite honesto: apagar/banir obriga clientes honestos; uma cópia modificada pode
+  guardar o que quiser, só não consegue forjar eventos.
 
 ## Atualização automática
 
