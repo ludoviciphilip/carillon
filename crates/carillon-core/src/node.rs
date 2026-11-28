@@ -447,6 +447,18 @@ impl Node {
         self.inner.store.kv_set("onboarded", &[1])
     }
 
+    /// Preferência booleana genérica do app (ex.: `auto_update`).
+    pub fn flag(&self, key: &str, default: bool) -> bool {
+        match self.inner.store.kv_get(&format!("flag.{key}")).ok().flatten() {
+            Some(v) => v == [1],
+            None => default,
+        }
+    }
+
+    pub fn set_flag(&self, key: &str, v: bool) -> Result<()> {
+        self.inner.store.kv_set(&format!("flag.{key}"), &[v as u8])
+    }
+
     pub fn set_no_relay(&self, v: bool) -> Result<()> {
         self.inner.store.kv_set("no_relay", &[v as u8])
     }

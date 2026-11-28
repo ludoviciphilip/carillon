@@ -4,6 +4,7 @@
 mod account;
 mod style;
 mod ui;
+mod update;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -29,6 +30,7 @@ const ADD_INPUT: &str = "add-friend";
 const MSG_LOG: &str = "msg-log";
 
 pub fn main() -> iced::Result {
+    update::remember_exe();
     if std::env::var_os("RUST_LOG").is_some() {
         tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -148,6 +150,12 @@ enum Msg {
     SecExportTo(Option<PathBuf>),
     SecRevoke,
     SecDone(Result<String, String>),
+    UpdCheck(bool),
+    UpdChecked(Result<Option<carillon_core::release::Manifest>, String>),
+    UpdInstall,
+    UpdProgress(update::Progress),
+    UpdRestart,
+    SetAutoUpdate(bool),
 }
 
 /// O que havia na área de transferência no Ctrl+V.
@@ -242,6 +250,8 @@ struct App {
     focused: bool,
 
     modal: Option<Modal>,
+    upd: Option<update::State>,
+    upd_manual: bool,
     toasts: Vec<Toast>,
     toast_seq: u64,
 }
@@ -298,6 +308,7 @@ impl App {
         Subscription::batch([
             Subscription::run(node_worker),
             iced::time::every(Duration::from_secs(1)).map(|_| Msg::Tick),
+            iced::time::every(update::EVERY).map(|_| Msg::UpdCheck(false)),
             iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Window(
                     w @ (window::Event::Focused
@@ -435,8 +446,7 @@ impl App {
             if let Some(n) = node {
                 let _ = tokio::time::timeout(Duration::from_secs(2), n.shutdown()).await;
             }
-            let exe = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok());
-            if let Some(exe) = exe {
+            if let Some(exe) = update::exe() {
                 let _ = std::process::Command::new(exe).spawn();
             }
         })
@@ -504,7 +514,13 @@ impl App {
                 } else if std::env::var("CARILLON_START_VIEW").as_deref() == Ok("settings") {
                     self.modal = Some(Modal::Settings(self.draft()));
                 }
-                let open = self.open_view(start);
+                let mut open = self.open_view(start);
+                if update::enabled() {
+                    open = Task::batch([
+                        open,
+                        Task::future(tokio::time::sleep(Duration::from_secs(4))).map(|_| Msg::UpdCheck(false)),
+                    ]);
+                }
                 if std::env::var("CARILLON_TEST_PASTE").is_ok() {
                     // Simula um Ctrl+V depois de abrir (testes sem teclado).
                     return open.chain(
@@ -512,6 +528,79 @@ impl App {
                     );
                 }
                 open
+            }
+            Msg::UpdCheck(manual) => {
+                if !update::enabled() {
+                    if manual {
+                        self.upd = Some(update::State::Failed("Esta compilação não se atualiza sozinha.".into()));
+                    }
+                    return Task::none();
+                }
+                if matches!(
+                    self.upd,
+                    Some(update::State::Checking | update::State::Downloading { .. } | update::State::Ready(_))
+                ) {
+                    return Task::none();
+                }
+                self.upd_manual = manual;
+                self.upd = Some(update::State::Checking);
+                Task::future(update::check()).map(|r| Msg::UpdChecked(r.map_err(|e| format!("{e:#}"))))
+            }
+            Msg::UpdChecked(r) => {
+                tracing::info!("upd checked: {:?}", r.as_ref().map(|m| m.as_ref().map(|m| m.version.clone())));
+                let manual = std::mem::take(&mut self.upd_manual);
+                match r {
+                    Ok(Some(m)) => {
+                        let auto = self.node.as_ref().is_some_and(|n| n.flag("auto_update", true));
+                        self.upd = Some(update::State::Available(m));
+                        if auto || manual {
+                            return self.update(Msg::UpdInstall);
+                        }
+                    }
+                    Ok(None) => {
+                        self.upd = Some(update::State::UpToDate);
+                    }
+                    Err(e) => {
+                        tracing::warn!("atualização: {e}");
+                        self.upd = if manual { Some(update::State::Failed(e)) } else { None };
+                    }
+                }
+                Task::none()
+            }
+            Msg::UpdInstall => {
+                let (Some(update::State::Available(m)), Some(n)) = (self.upd.clone(), self.node.as_ref()) else {
+                    return Task::none();
+                };
+                self.upd = Some(update::State::Downloading { version: m.version.clone(), done: 0, total: 0 });
+                Task::run(update::install(m, n.data_dir().to_path_buf()), Msg::UpdProgress)
+            }
+            Msg::UpdProgress(p) => {
+                if !matches!(p, update::Progress::Bytes(..)) {
+                    tracing::info!("upd progress: {p:?}");
+                }
+                match p {
+                    update::Progress::Bytes(done, total) => {
+                        if let Some(update::State::Downloading { done: d, total: t, .. }) = &mut self.upd {
+                            (*d, *t) = (done, total);
+                        }
+                    }
+                    update::Progress::Done(Ok(v)) => {
+                        self.toast(format!("Carillon {v} instalado. Reabra o app para usar a versão nova."));
+                        self.upd = Some(update::State::Ready(v));
+                    }
+                    update::Progress::Done(Err(e)) => {
+                        self.toast(format!("A atualização falhou: {e}"));
+                        self.upd = Some(update::State::Failed(e));
+                    }
+                }
+                Task::none()
+            }
+            Msg::UpdRestart => self.relaunch(),
+            Msg::SetAutoUpdate(v) => {
+                if let Some(n) = &self.node {
+                    let _ = n.set_flag("auto_update", v);
+                }
+                Task::none()
             }
             Msg::NodeFailed(e) => {
                 self.boot_error = Some(e);
@@ -1257,11 +1346,56 @@ impl App {
         .padding([10, 10])
         .style(bg(USER_PANEL));
 
-        container(column![header, list, user])
+        let mut side = column![header, list];
+        if let Some(b) = self.update_banner() {
+            side = side.push(container(b).padding([8, 8]));
+        }
+        container(side.push(user))
             .width(272)
             .height(Length::Fill)
             .style(bg(SIDEBAR))
             .into()
+    }
+
+    /// Aviso de atualização no rodapé da barra lateral.
+    fn update_banner(&self) -> Option<Element<'_, Msg>> {
+        let (title, sub, action): (String, String, Option<(&str, Msg)>) = match self.upd.as_ref()? {
+            update::State::Available(m) => (
+                format!("Carillon {} disponível", m.version),
+                format!("Você está na {}", update::CURRENT),
+                Some(("Atualizar", Msg::UpdInstall)),
+            ),
+            update::State::Downloading { version, done, total } => (
+                format!("Baixando Carillon {version}"),
+                if *total > 0 {
+                    format!("{}%  ·  {:.1} de {:.1} MB", done * 100 / total, *done as f64 / 1e6, *total as f64 / 1e6)
+                } else {
+                    "conectando…".into()
+                },
+                None,
+            ),
+            update::State::Ready(v) => (
+                format!("Carillon {v} pronto"),
+                "Reabra para aplicar".into(),
+                Some(("Reiniciar", Msg::UpdRestart)),
+            ),
+            _ => return None,
+        };
+        let mut r = row![
+            icon(&ICONS.download, 18.0, ACCENT),
+            column![
+                text(title).size(13).font(SEMIBOLD).wrapping(text::Wrapping::None),
+                text(sub).size(11).color(MUTED).wrapping(text::Wrapping::None),
+            ]
+            .spacing(1)
+            .width(Length::Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if let Some((label, msg)) = action {
+            r = r.push(button(text(label).size(12).font(SEMIBOLD)).padding([6, 10]).style(btn_primary).on_press(msg));
+        }
+        Some(container(r).padding([10, 12]).width(Length::Fill).style(update_card).into())
     }
 
     fn main(&self) -> Element<'_, Msg> {
@@ -2031,6 +2165,8 @@ impl App {
                 .spacing(6),
             );
             col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
+            col = col.push(self.updates_view());
+            col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
             col = col.push(self.security_view(d));
         }
         col = col.push(err);
@@ -2047,6 +2183,60 @@ impl App {
             .max_height(700)
             .style(modal_card)
             .into()
+    }
+
+    fn updates_view(&self) -> Element<'_, Msg> {
+        let auto = self.node.as_ref().is_some_and(|n| n.flag("auto_update", true));
+        let status: Option<(String, iced::Color)> = match &self.upd {
+            Some(update::State::Checking) => Some(("Procurando…".into(), MUTED)),
+            Some(update::State::UpToDate) => Some(("Você está na versão mais nova.".into(), GOOD)),
+            Some(update::State::Available(m)) => Some((format!("Versão {} disponível.", m.version), ACCENT2)),
+            Some(update::State::Downloading { version, .. }) => Some((format!("Baixando {version}…"), ACCENT2)),
+            Some(update::State::Ready(v)) => Some((format!("{v} instalada: reabra o app."), GOOD)),
+            Some(update::State::Failed(e)) => Some((e.clone(), BAD)),
+            None => None,
+        };
+        let mut line = row![
+            button(text("Procurar atualizações").size(13).font(MEDIUM))
+                .padding([7, 12])
+                .style(btn_secondary)
+                .on_press_maybe(
+                    (!matches!(self.upd, Some(update::State::Checking | update::State::Downloading { .. })))
+                        .then_some(Msg::UpdCheck(true))
+                ),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        if let Some(update::State::Ready(_)) = self.upd {
+            line = line.push(
+                button(text("Reiniciar agora").size(13).font(SEMIBOLD))
+                    .padding([7, 12])
+                    .style(btn_primary)
+                    .on_press(Msg::UpdRestart),
+            );
+        }
+        if let Some((s, c)) = status {
+            line = line.push(text(s).size(12).color(c));
+        }
+        column![
+            text("ATUALIZAÇÕES").size(11).font(SEMIBOLD).color(FAINT),
+            row![
+                column![
+                    text(format!("Carillon {}", update::CURRENT)).size(15).font(SEMIBOLD),
+                    text("Atualizar sozinho: baixa em segundo plano e confere a assinatura do projeto antes de instalar.")
+                        .size(12)
+                        .color(MUTED),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                toggler(auto).on_toggle(Msg::SetAutoUpdate).size(22),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+            line,
+        ]
+        .spacing(10)
+        .into()
     }
 
     fn security_view<'a>(&'a self, d: &'a Draft) -> Element<'a, Msg> {

@@ -103,6 +103,15 @@ pub fn toast(_: &Theme) -> container::Style {
     }
 }
 
+pub fn update_card(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(rgba(0xe0a050, 0.10).into()),
+        border: Border { radius: 10.0.into(), width: 1.0, color: rgba(0xe0a050, 0.35) },
+        text_color: Some(TEXT),
+        ..Default::default()
+    }
+}
+
 pub fn toast_danger(_: &Theme) -> container::Style {
     container::Style {
         background: Some(rgb(0x2c1a1f).into()),

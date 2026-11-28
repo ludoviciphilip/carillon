@@ -45,6 +45,20 @@ Sem servidor, a conta é uma chave. Desde o protocolo `carillon/2`:
   amizades antigas (guardadas pela chave do aparelho) migram para a conta
   quando o amigo conecta.
 
+## Atualização automática
+
+Ao abrir (e a cada 6 h) o app baixa `releases/latest/download/latest.json` e
+`latest.json.sig`. O manifesto só vale se a assinatura ed25519 bater com a chave
+de release embutida (`carillon-core/src/release.rs`); o binário só é instalado se
+o SHA-256 bater com o do manifesto. Então nem o GitHub nem alguém no meio do
+caminho consegue empurrar um executável adulterado. O executável é trocado no
+lugar (funciona com o app aberto, inclusive no Windows) e a versão nova entra ao
+reabrir. Pode ser desligado nas Configurações. Builds de desenvolvimento não se
+atualizam (`CARILLON_UPDATE_URL` liga para testes, `file://` aceito).
+
+Publicar: `bash scripts/release.sh <versão> notas.txt` (a chave privada fica em
+`~/.config/carillon/release.key`, fora do repositório).
+
 ## Fase 1: amigos, mensagens e arquivos
 
 - Amizade por código `CAR…` (aparelho + conta + endereços + apelido). Pedido → aceitar/recusar.

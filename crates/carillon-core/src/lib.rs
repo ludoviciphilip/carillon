@@ -5,6 +5,7 @@ pub mod code;
 pub mod identity;
 pub mod node;
 pub mod proto;
+pub mod release;
 pub mod store;
 
 pub use iroh::EndpointId;
