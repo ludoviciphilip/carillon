@@ -334,6 +334,10 @@ impl Mixer {
         }
     }
 
+    pub fn volume_of(&self, peer: &PeerKey) -> f32 {
+        self.vols.get(peer).copied().unwrap_or(1.0)
+    }
+
     pub fn remove(&mut self, peer: &PeerKey) {
         self.peers.remove(peer);
         self.streams.remove(peer);

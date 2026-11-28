@@ -84,6 +84,10 @@ struct Shared {
     volume: Mutex<f32>,
     opts: Mutex<CaptureOpts>,
     recorded: Mutex<Vec<f32>>,
+    /// Troca de dispositivos: a thread antiga sai quando isto muda.
+    generation: std::sync::atomic::AtomicU64,
+    send: Mutex<Option<Sender>>,
+    thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 /// Motor rodando. Clonável; para com [`Engine::stop`].
@@ -112,18 +116,22 @@ impl Engine {
             volume: Mutex::new(cfg.volume),
             opts: Mutex::new(cfg.capture),
             recorded: Mutex::new(Vec::new()),
+            generation: Default::default(),
+            send: Mutex::new(Some(Box::new(send))),
+            thread: Mutex::new(None),
         });
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
-        let sh2 = sh.clone();
-        let send: Sender = Box::new(send);
-        thread::Builder::new().name("carillon-voz".into()).spawn(move || {
-            if let Err(e) = run(sh2.clone(), cfg, send, &ready_tx) {
-                sh2.levels.lock().error = Some(format!("{e:#}"));
-                let _ = ready_tx.send(Err(e));
-            }
-        })?;
-        ready_rx.recv_timeout(Duration::from_secs(8)).map_err(|_| anyhow!("o áudio não respondeu"))??;
+        spawn_run(&sh, cfg)?;
         Ok(Engine { sh })
+    }
+
+    /// Troca microfone e saída sem desmontar nada (mixer, volumes e o resto ficam).
+    pub fn set_devices(&self, input: Input, output: Output) -> Result<()> {
+        self.sh.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(t) = self.sh.thread.lock().take() {
+            let _ = t.join();
+        }
+        let cfg = Config { input, output, capture: *self.sh.opts.lock(), volume: *self.sh.volume.lock() };
+        spawn_run(&self.sh, cfg)
     }
 
     /// Pacote recebido de alguém.
@@ -298,7 +306,24 @@ macro_rules! by_format {
 }
 
 /// Laço principal (na thread de voz; os streams do cpal ficam aqui).
-fn run(sh: Arc<Shared>, cfg: Config, mut send: Sender, ready: &std::sync::mpsc::Sender<Result<()>>) -> Result<()> {
+fn spawn_run(sh: &Arc<Shared>, cfg: Config) -> Result<()> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+    let sh2 = sh.clone();
+    let generation = sh.generation.load(Ordering::SeqCst);
+    let t = thread::Builder::new().name("carillon-voz".into()).spawn(move || {
+        let Some(mut send) = sh2.send.lock().take() else { return };
+        sh2.levels.lock().error = None;
+        if let Err(e) = run(sh2.clone(), cfg, &mut send, &ready_tx, generation) {
+            sh2.levels.lock().error = Some(format!("{e:#}"));
+            let _ = ready_tx.send(Err(e));
+        }
+        *sh2.send.lock() = Some(send);
+    })?;
+    *sh.thread.lock() = Some(t);
+    ready_rx.recv_timeout(Duration::from_secs(8)).map_err(|_| anyhow!("o áudio não respondeu"))?
+}
+
+fn run(sh: Arc<Shared>, cfg: Config, send: &mut Sender, ready: &std::sync::mpsc::Sender<Result<()>>, generation: u64) -> Result<()> {
     let host = cpal::default_host();
     let mut streams: Vec<cpal::Stream> = Vec::new();
 
@@ -399,7 +424,7 @@ fn run(sh: Arc<Shared>, cfg: Config, mut send: Sender, ready: &std::sync::mpsc::
     let mut outbuf = Vec::with_capacity(FRAME * 2);
     let start = Instant::now();
     let mut ticks_done: u64 = 0;
-    while !sh.stop.load(Ordering::Relaxed) {
+    while !sh.stop.load(Ordering::Relaxed) && sh.generation.load(Ordering::Relaxed) == generation {
         let muted = sh.muted.load(Ordering::Relaxed);
         let deaf = sh.deafened.load(Ordering::Relaxed);
         cap.opts = *sh.opts.lock();
@@ -430,14 +455,14 @@ fn run(sh: Arc<Shared>, cfg: Config, mut send: Sender, ready: &std::sync::mpsc::
             match &mut aec {
                 Some(a) if cap.opts.echo_cancel => {
                     let clean = a.capture(&buf48);
-                    cap.feed(clean, muted || deaf, &mut send);
+                    cap.feed(clean, muted || deaf, &mut *send);
                 }
                 Some(a) => {
                     // desligado: mantém o AEC alimentado para religar sem reaprender
                     let _ = a.capture(&buf48);
-                    cap.feed(&buf48, muted || deaf, &mut send);
+                    cap.feed(&buf48, muted || deaf, &mut *send);
                 }
-                None => cap.feed(&buf48, muted || deaf, &mut send),
+                None => cap.feed(&buf48, muted || deaf, &mut *send),
             }
             let mut l = sh.levels.lock();
             l.mic = ((cap.level_db + 60.0) / 60.0).clamp(0.0, 1.0);
@@ -673,5 +698,52 @@ mod tests {
         let rms = (got.iter().map(|v| v * v).sum::<f32>() / got.len().max(1) as f32).sqrt();
         assert!(got.len() > RATE as usize, "a caixa virtual recebeu {} amostras", got.len());
         assert!(rms > 0.05, "som chegou na caixa virtual: rms {rms}");
+    }
+
+    #[test]
+    fn troca_de_dispositivo_sem_desmontar() {
+        let got = Arc::new(Mutex::new(0usize));
+        let g2 = got.clone();
+        let tone: Vec<f32> = (0..RATE as usize).map(|i| 0.3 * (std::f32::consts::TAU * 200.0 * i as f32 / RATE as f32).sin()).collect();
+        let e = Engine::start(
+            Config { input: Input::Silence, output: Output::Null { record: true }, capture: CaptureOpts { noise_suppression: false, ..Default::default() }, ..Default::default() },
+            move |_| *g2.lock() += 1,
+        )
+        .unwrap();
+        e.set_peer_volume([5; 32], 0.5);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(*got.lock(), 0, "silêncio não transmite");
+        e.set_devices(Input::Samples(Arc::new(tone)), Output::Null { record: true }).unwrap();
+        thread::sleep(Duration::from_millis(600));
+        let n = *got.lock();
+        assert!(n > 15, "depois da troca, o novo microfone transmite: {n}");
+        assert_eq!(e.sh.mixer.lock().volume_of(&[5; 32]), 0.5, "o mixer (e os volumes) ficaram");
+        e.stop();
+    }
+
+    #[test]
+    fn troca_para_microfone_virtual() {
+        let got = Arc::new(Mutex::new(0usize));
+        let g2 = got.clone();
+        let vin = virt::register_input("Celular (troca)");
+        let e = Engine::start(
+            Config { input: Input::Silence, output: Output::Null { record: false }, capture: CaptureOpts { noise_suppression: false, ..Default::default() }, ..Default::default() },
+            move |_| *g2.lock() += 1,
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let vout = virt::register_output("Celular (troca saída)");
+        vout.listening.store(true, Ordering::Relaxed);
+        e.set_devices(Input::Device(Some("Celular (troca)".into())), Output::Device(Some("Celular (troca saída)".into()))).unwrap();
+        let tone: Vec<f32> = (0..960).map(|i| 0.3 * (std::f32::consts::TAU * 300.0 * i as f32 / RATE as f32).sin()).collect();
+        for _ in 0..40 {
+            vin.push(&tone);
+            thread::sleep(Duration::from_millis(20));
+            let _ = vout.take();
+        }
+        let n = *got.lock();
+        e.stop();
+        virt::unregister("Celular (troca)");
+        assert!(n > 20, "o microfone virtual transmite depois da troca: {n}");
     }
 }

@@ -10,10 +10,12 @@ $SERVE 25 > "$T/phone-serve.log" 2>&1 &
 SRV=$!
 for i in $(seq 1 30); do grep -q '^LOCAL' "$T/phone-serve.log" && break; sleep 0.3; done
 URL=$(grep '^LOCAL' "$T/phone-serve.log" | cut -d' ' -f2)
+# MODO=script testa o caminho sem AudioWorklet
+[ -n "${MODO:-}${SR:-}" ] && URL=$(echo "$URL" | sed "s|/#|/?modo=${MODO:-}\&sr=${SR:-}#|")
 rm -rf "$T/phone-chrome"
 google-chrome-stable --headless=new --remote-debugging-port=9444 --user-data-dir="$T/phone-chrome" \
   --use-fake-ui-for-media-stream --use-fake-device-for-media-stream --ignore-certificate-errors \
-  --autoplay-policy=no-user-gesture-required --no-first-run about:blank >/dev/null 2>&1 &
+--no-first-run about:blank >/dev/null 2>&1 &
 CH=$!
 sleep 2
 node - "$URL" <<'EOF'
@@ -35,7 +37,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   for (const b of ['mic', 'spk', 'cam']) { await ev(`document.getElementById('${b}').click()`); await sleep(800); }
   for (let i = 0; i < 6; i++) {
     await sleep(2000);
-    console.log('página:', JSON.stringify(await ev('JSON.stringify({...window.__stats, mic: document.getElementById("mic-s").textContent, spk: document.getElementById("spk-s").textContent, cam: document.getElementById("cam-s").textContent, sr: ctx && ctx.sampleRate})')));
+    console.log('página:', JSON.stringify(await ev('JSON.stringify({...window.__stats, modo: audioMode, mic: document.getElementById("mic-s").textContent, spk: document.getElementById("spk-s").textContent, cam: document.getElementById("cam-s").textContent, sr: ctx && ctx.sampleRate})')));
   }
   ws.close();
   process.exit(0);

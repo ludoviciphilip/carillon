@@ -945,6 +945,18 @@ impl App {
             Msg::Node(e) => self.on_event(e),
             Msg::Tick => {
                 self.phone_tick();
+                // teste: troca para o celular no meio da chamada (como alguém faria nas Configurações)
+                if let Ok(s) = std::env::var("CARILLON_TEST_SWITCH_PHONE")
+                    && let Ok(s) = s.parse::<u64>()
+                    && self.booted.is_some_and(|t| t.elapsed() > Duration::from_secs(s))
+                    && let Some(n) = self.node.clone()
+                    && n.setting("voice.in").as_deref() != Some(carillon_phone::MIC)
+                {
+                    tracing::info!("teste: trocando para o celular");
+                    let _ = n.set_setting("voice.in", Some(carillon_phone::MIC));
+                    let _ = n.set_setting("voice.out", Some(carillon_phone::SPEAKER));
+                    self.apply_voice_devices();
+                }
                 // teste do "Reiniciar" (atualização) sem precisar de uma versão nova
                 if let Ok(s) = std::env::var("CARILLON_TEST_RELAUNCH")
                     && let Ok(s) = s.parse::<u64>()
@@ -1457,6 +1469,8 @@ impl App {
                     return Task::none();
                 }
                 let dev = |s: &str| (s != DEFAULT_DEV).then(|| s.to_string());
+                let devices_changed = n.setting("voice.in").filter(|s| !s.is_empty()) != dev(&d.voice_in)
+                    || n.setting("voice.out").filter(|s| !s.is_empty()) != dev(&d.voice_out);
                 let _ = n.set_setting("voice.in", dev(&d.voice_in).as_deref());
                 let _ = n.set_setting("voice.out", dev(&d.voice_out).as_deref());
                 let _ = n.set_setting("camera.dev", dev(&d.camera).as_deref());
@@ -1471,6 +1485,9 @@ impl App {
                 }
                 self.modal = None;
                 self.reload_friends();
+                if devices_changed {
+                    self.apply_voice_devices();
+                }
                 if relay_changed {
                     self.toast("Modo de rede salvo. Feche e abra o Carillon para aplicar.");
                 }
@@ -2815,7 +2832,7 @@ impl App {
                 .align_y(Alignment::Center),
             );
         } else {
-            col = col.push(text("Fones de ouvido evitam eco. Microfone e saída novos valem na próxima chamada.").size(12).color(FAINT));
+            col = col.push(text("Microfone e saída valem na hora, mesmo no meio de uma chamada.").size(12).color(FAINT));
         }
         col.into()
     }

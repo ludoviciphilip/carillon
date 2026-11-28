@@ -33,6 +33,7 @@
   .meter i { display:block; height:100%; width:0; background:var(--good); transition:width .08s; }
   .tip { color:var(--muted); font-size:12.5px; line-height:1.5; margin-top:18px; }
   .err { color:var(--bad); }
+  small.err { display:block; margin-top:6px; }
 </style>
 </head>
 <body>
@@ -43,17 +44,17 @@
 
   <div class="opt">
     <div class="ic">🎙️</div>
-    <div class="txt"><b>Microfone</b><small id="mic-s">Desligado</small><div class="meter"><i id="lvl"></i></div></div>
+    <div class="txt"><b>Microfone</b><small id="mic-s">Desligado</small><div class="meter"><i id="lvl"></i></div><small class="err" id="mic-e" style="display:none"></small></div>
     <button class="sw" id="mic" aria-label="Microfone"></button>
   </div>
   <div class="opt">
     <div class="ic">🔊</div>
-    <div class="txt"><b>Alto-falante</b><small id="spk-s">Desligado</small></div>
+    <div class="txt"><b>Alto-falante</b><small id="spk-s">Desligado</small><small class="err" id="spk-e" style="display:none"></small></div>
     <button class="sw" id="spk" aria-label="Alto-falante"></button>
   </div>
   <div class="opt" style="flex-wrap:wrap">
     <div class="ic">📷</div>
-    <div class="txt"><b>Câmera</b><small id="cam-s">Desligada</small></div>
+    <div class="txt"><b>Câmera</b><small id="cam-s">Desligada</small><small class="err" id="cam-e" style="display:none"></small></div>
     <button class="sw" id="cam" aria-label="Câmera"></button>
     <div style="flex-basis:100%">
       <video id="pv" playsinline muted autoplay></video>
@@ -63,7 +64,9 @@
 
   <p class="tip">No computador, escolha <b>Celular (microfone)</b>, <b>Celular (alto-falante)</b> ou <b>Celular (câmera)</b> em Configurações › Voz e áudio.
   Deixe esta página aberta e a tela ligada enquanto usa.</p>
+  <p class="tip" id="diag"></p>
 
+<script id="wk" type="text/plain">/*__WORKLET__*/</script>
 <script>
 const token = location.hash.slice(1);
 const $ = (id) => document.getElementById(id);
@@ -100,58 +103,169 @@ function ui() {
   $('flip').style.display = want.camera ? 'block' : 'none';
 }
 
-async function audio() {
+// ---- áudio
+// Regras dos celulares (principalmente o Safari do iPhone): o AudioContext só toca se
+// for criado/retomado DENTRO do toque, sem esperar nada antes. Então: cria e retoma na
+// hora (síncrono), e só depois carrega o processador. Sem forçar 48 kHz (alguns
+// navegadores recusam ligar o microfone num contexto com outra taxa): o processador
+// converte para 48 kHz.
+let audioMode = null;      // 'worklet' | 'script'
+let loading = null;
+function audioNow() {
   if (!ctx) {
-    ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000, latencyHint: 'interactive' });
-    await ctx.audioWorklet.addModule('/worklet.js');
+    const AC = window.AudioContext || window.webkitAudioContext;
+    const sr = +((location.search.match(/sr=(\d+)/) || [])[1] || 0);   // teste: força uma taxa
+    ctx = new AC(sr ? { latencyHint: 'interactive', sampleRate: sr } : { latencyHint: 'interactive' });
+    ctx.onstatechange = () => diag();
   }
-  if (ctx.state !== 'running') await ctx.resume();
+  try { ctx.resume(); } catch (_) {}
   return ctx;
+}
+function loadAudio() {
+  if (loading) return loading;
+  loading = (async () => {
+    if (ctx.audioWorklet && !/modo=script/.test(location.search)) {
+      try {
+        const src = document.getElementById('wk').textContent;
+        const url = URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
+        await ctx.audioWorklet.addModule(url);
+        audioMode = 'worklet';
+        return audioMode;
+      } catch (e) {
+        try { await ctx.audioWorklet.addModule('/worklet.js'); audioMode = 'worklet'; return audioMode; }
+        catch (e2) { console.log('worklet falhou', e, e2); }
+      }
+    }
+    audioMode = 'script';
+    return audioMode;
+  })();
+  return loading;
+}
+function diag() {
+  const d = $('diag');
+  if (!d) return;
+  d.textContent = ctx ? `áudio: ${ctx.state}, ${ctx.sampleRate} Hz, ${audioMode || '…'}` : '';
+}
+function setErr(id, msg) { const e = $(id); e.textContent = msg || ''; e.style.display = msg ? 'block' : 'none'; }
+
+// microfone → blocos de 960 amostras a 48 kHz (ScriptProcessor: reamostra aqui)
+function micChunk(f) {
+  let peak = 0;
+  const b = new ArrayBuffer(1 + f.length * 2), v = new DataView(b);
+  v.setUint8(0, 1);
+  for (let i = 0; i < f.length; i++) {
+    const s = Math.max(-1, Math.min(1, f[i]));
+    peak = Math.max(peak, Math.abs(s));
+    v.setInt16(1 + i * 2, s * 32767, true);
+  }
+  $('lvl').style.width = Math.min(100, peak * 140) + '%';
+  window.__stats.micPeak = Math.max(window.__stats.micPeak || 0, peak);
+  if (ws && ws.readyState === 1 && ws.bufferedAmount < 200000) { ws.send(b); window.__stats.micSent++; }
+}
+function scriptCapture(c, src) {
+  const node = c.createScriptProcessor(2048, 1, 1);
+  const ratio = c.sampleRate / 48000;
+  let pos = 0, prev = 0, buf = new Float32Array(960), n = 0;
+  node.onaudioprocess = (e) => {
+    const ch = e.inputBuffer.getChannelData(0);
+    for (let i = 0; i < ch.length; i++) {
+      const s = ch[i];
+      while (pos <= 1) { buf[n++] = prev + (s - prev) * pos; if (n === 960) { micChunk(buf); buf = new Float32Array(960); n = 0; } pos += ratio; }
+      pos -= 1; prev = s;
+    }
+    e.outputBuffer.getChannelData(0).fill(0);
+  };
+  src.connect(node);
+  node.connect(c.destination);
+  return node;
+}
+// alto-falante sem worklet: fila simples
+let spkQ = [], spkLen = 0, spkOff = 0, spkStarted = false;
+function scriptPlayer(c) {
+  const node = c.createScriptProcessor(2048, 1, 2);
+  const ratio = 48000 / c.sampleRate;
+  let pos = 0, cur = 0;
+  const next = () => {
+    while (spkQ.length && spkOff >= spkQ[0].length) { spkQ.shift(); spkOff = 0; }
+    if (!spkQ.length) return 0;
+    spkLen--; return spkQ[0][spkOff++];
+  };
+  node.onaudioprocess = (e) => {
+    const l = e.outputBuffer.getChannelData(0), r = e.outputBuffer.getChannelData(1);
+    if (!spkStarted && spkLen >= 4800) spkStarted = true;
+    if (spkStarted && spkLen <= 0) spkStarted = false;
+    for (let i = 0; i < l.length; i++) {
+      if (spkStarted) { pos += ratio; while (pos >= 1) { cur = next(); pos -= 1; } } else cur = 0;
+      l[i] = r[i] = cur;
+    }
+  };
+  node.connect(c.destination);
+  node.feed = (f) => { spkQ.push(f); spkLen += f.length; while (spkLen > 14400 && spkQ.length > 1) { spkLen -= spkQ.shift().length - spkOff; spkOff = 0; } };
+  node.flush = () => { spkQ = []; spkLen = 0; spkOff = 0; spkStarted = false; };
+  return node;
 }
 
 async function setMic(on) {
+  setErr('mic-e');
   if (on) {
+    const c = audioNow();            // no toque, antes de qualquer espera
     try {
-      const c = await audio();
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      await loadAudio();
+      await c.resume().catch(() => {});
       const src = c.createMediaStreamSource(micStream);
-      capNode = new AudioWorkletNode(c, 'carillon-cap');
-      capNode.port.onmessage = (e) => {
-        const f = e.data;
-        let peak = 0;
-        const b = new ArrayBuffer(1 + f.length * 2), v = new DataView(b);
-        v.setUint8(0, 1);
-        for (let i = 0; i < f.length; i++) {
-          const s = Math.max(-1, Math.min(1, f[i]));
-          peak = Math.max(peak, Math.abs(s));
-          v.setInt16(1 + i * 2, s * 32767, true);
-        }
-        $('lvl').style.width = Math.min(100, peak * 140) + '%';
-        if (ws && ws.readyState === 1 && ws.bufferedAmount < 200000) { ws.send(b); window.__stats.micSent++; }
-      };
-      src.connect(capNode);
-      // o nó precisa estar ligado à saída para rodar (sem som: ganho zero)
-      const mute = c.createGain(); mute.gain.value = 0; capNode.connect(mute).connect(c.destination);
+      if (audioMode === 'worklet') {
+        capNode = new AudioWorkletNode(c, 'carillon-cap');
+        capNode.port.onmessage = (e) => micChunk(e.data);
+        src.connect(capNode);
+        const mute = c.createGain(); mute.gain.value = 0; capNode.connect(mute).connect(c.destination);
+      } else {
+        capNode = scriptCapture(c, src);
+      }
       want.mic = true;
-    } catch (e) { alert('Não deu para abrir o microfone: ' + e.message); want.mic = false; }
+    } catch (e) {
+      console.log('microfone', e);
+      setErr('mic-e', 'Não deu para ligar o microfone: ' + (e.name === 'NotAllowedError' ? 'o navegador não deu permissão (veja o cadeado/“aA” na barra de endereço).' : e.message || e.name));
+      if (micStream) micStream.getTracks().forEach((t) => t.stop());
+      micStream = null; want.mic = false;
+    }
   } else {
     if (micStream) micStream.getTracks().forEach((t) => t.stop());
     if (capNode) capNode.disconnect();
     micStream = capNode = null; want.mic = false; $('lvl').style.width = '0';
   }
-  ui(); hello(); keepAwake();
+  diag(); ui(); hello(); keepAwake();
 }
 
 async function setSpeaker(on) {
+  setErr('spk-e');
   if (on) {
-    const c = await audio();
-    if (!playNode) { playNode = new AudioWorkletNode(c, 'carillon-play', { outputChannelCount: [2] }); playNode.connect(c.destination); }
-    want.speaker = true;
+    const c = audioNow();
+    try {
+      await loadAudio();
+      await c.resume().catch(() => {});
+      if (!playNode) {
+        if (audioMode === 'worklet') {
+          playNode = new AudioWorkletNode(c, 'carillon-play', { outputChannelCount: [2] });
+          playNode.connect(c.destination);
+          playNode.feed = (f) => playNode.port.postMessage(f, [f.buffer]);
+          playNode.flush = () => playNode.port.postMessage('flush');
+        } else {
+          playNode = scriptPlayer(c);
+        }
+      }
+      if (c.state !== 'running') setErr('spk-e', 'O navegador segurou o som. Toque no botão de novo.');
+      want.speaker = true;
+    } catch (e) {
+      console.log('alto-falante', e);
+      setErr('spk-e', 'Não deu para ligar o alto-falante: ' + (e.message || e.name));
+      want.speaker = false;
+    }
   } else {
-    if (playNode) { playNode.port.postMessage('flush'); }
+    if (playNode) playNode.flush();
     want.speaker = false;
   }
-  ui(); hello(); keepAwake();
+  diag(); ui(); hello(); keepAwake();
 }
 
 async function startCam() {
@@ -163,7 +277,7 @@ async function startCam() {
 async function setCam(on) {
   if (on) {
     try { await startCam(); want.camera = true; sendFrames(); }
-    catch (e) { alert('Não deu para abrir a câmera: ' + e.message); want.camera = false; }
+    catch (e) { setErr('cam-e', 'Não deu para ligar a câmera: ' + (e.name === 'NotAllowedError' ? 'o navegador não deu permissão.' : e.message || e.name)); want.camera = false; }
   } else {
     if (camStream) camStream.getTracks().forEach((t) => t.stop());
     camStream = null; want.camera = false; clearTimeout(camTimer);
@@ -204,6 +318,9 @@ async function keepAwake() {
   } catch (_) {}
 }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { keepAwake(); if (ctx) ctx.resume(); } });
+// qualquer toque na página retoma o som se o navegador tiver pausado
+document.addEventListener('touchend', () => { if (ctx && ctx.state !== 'running') ctx.resume(); }, { passive: true });
+document.addEventListener('click', () => { if (ctx && ctx.state !== 'running') ctx.resume(); });
 
 function connect() {
   if (!token) { $('st').innerHTML = '<span class="err">Abra este endereço pelo QR do Carillon (falta o código).</span>'; return; }
@@ -217,7 +334,8 @@ function connect() {
       const n = (e.data.byteLength - 1) / 2, f = new Float32Array(n);
       for (let i = 0; i < n; i++) f[i] = d.getInt16(1 + i * 2, true) / 32768;
       window.__stats.spkBytes += n * 2;
-      playNode.port.postMessage(f, [f.buffer]);
+      for (let i = 0; i < n; i += 8) window.__stats.spkPeak = Math.max(window.__stats.spkPeak || 0, Math.abs(f[i]));
+      playNode.feed(f);
     }
   };
   ws.onclose = (e) => {

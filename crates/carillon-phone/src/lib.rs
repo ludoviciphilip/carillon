@@ -245,7 +245,9 @@ pub fn qr_rgba(text: &str, scale: usize) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 async fn page() -> Response {
-    ([(header::CACHE_CONTROL, "no-store")], Html(PAGE)).into_response()
+    // o processador de áudio vai dentro da página (o celular não precisa buscar outro arquivo)
+    let html = PAGE.replace("/*__WORKLET__*/", WORKLET);
+    ([(header::CACHE_CONTROL, "no-store")], Html(html)).into_response()
 }
 
 async fn worklet() -> Response {

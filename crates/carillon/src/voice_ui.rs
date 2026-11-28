@@ -123,15 +123,7 @@ impl App {
             return Ok(());
         }
         let Some(n) = self.node.clone() else { return Err("sem nó".into()) };
-        let input = match std::env::var("CARILLON_VOICE_INPUT").as_deref() {
-            Ok("silence") => Input::Silence,
-            Ok("tone") => Input::Samples(Arc::new(test_voice())),
-            _ => Input::Device(n.setting("voice.in").filter(|s| !s.is_empty())),
-        };
-        let output = match std::env::var("CARILLON_VOICE_OUTPUT").as_deref() {
-            Ok("null") => Output::Null { record: false },
-            _ => Output::Device(n.setting("voice.out").filter(|s| !s.is_empty())),
-        };
+        let (input, output) = self.voice_devices();
         let noise = n.flag("voice.noise", true);
         let echo = n.flag("voice.echo", true);
         let synthetic = matches!(input, Input::Samples(_));
@@ -150,6 +142,31 @@ impl App {
         self.vc.engine = Some(engine);
         self.apply_volumes();
         Ok(())
+    }
+
+    /// Microfone e saída escolhidos (ou os de teste).
+    fn voice_devices(&self) -> (Input, Output) {
+        let n = self.node.as_ref();
+        let input = match std::env::var("CARILLON_VOICE_INPUT").as_deref() {
+            Ok("silence") => Input::Silence,
+            Ok("tone") => Input::Samples(Arc::new(test_voice())),
+            _ => Input::Device(n.and_then(|n| n.setting("voice.in")).filter(|s| !s.is_empty())),
+        };
+        let output = match std::env::var("CARILLON_VOICE_OUTPUT").as_deref() {
+            Ok("null") => Output::Null { record: false },
+            _ => Output::Device(n.and_then(|n| n.setting("voice.out")).filter(|s| !s.is_empty())),
+        };
+        (input, output)
+    }
+
+    /// Microfone/saída mudaram: troca na hora, sem sair da chamada.
+    pub(crate) fn apply_voice_devices(&mut self) {
+        let (input, output) = self.voice_devices();
+        if let Some(e) = self.vc.engine.clone()
+            && let Err(e) = e.set_devices(input, output)
+        {
+            self.toast(format!("Não consegui trocar o áudio: {e:#}"));
+        }
     }
 
     fn stop_engine(&mut self) {

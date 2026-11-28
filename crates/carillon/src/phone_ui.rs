@@ -22,6 +22,7 @@ pub struct PhoneUi {
     pub server: Option<Arc<PhoneServer>>,
     pub qr: Option<(String, image::Handle)>,
     pub error: Option<String>,
+    last: carillon_phone::Status,
 }
 
 impl App {
@@ -99,8 +100,23 @@ impl App {
 
     /// Chamado a cada segundo: o IP pode mudar (Wi-Fi trocou).
     pub(crate) fn phone_tick(&mut self) {
-        if self.ph.server.is_some() {
-            self.phone_refresh_qr();
+        let Some(s) = self.ph.server.clone() else { return };
+        self.phone_refresh_qr();
+        let st = s.status();
+        if st != self.ph.last {
+            let n = self.node.clone();
+            let chosen = |k: &str| n.as_ref().and_then(|n| n.setting(k)).filter(|s| !s.is_empty());
+            let dev = st.device.clone().unwrap_or_else(|| "O celular".into());
+            if st.mic && !self.ph.last.mic && chosen("voice.in").as_deref() != Some(carillon_phone::MIC) {
+                self.toast(format!("📱 {dev} está oferecendo o microfone. Para usar, escolha \"{}\" em Configurações › Voz e áudio.", carillon_phone::MIC));
+            }
+            if st.speaker && !self.ph.last.speaker && chosen("voice.out").as_deref() != Some(carillon_phone::SPEAKER) {
+                self.toast(format!("📱 {dev} está oferecendo o alto-falante. Para usar, escolha \"{}\" em Configurações › Voz e áudio.", carillon_phone::SPEAKER));
+            }
+            if st.device.is_some() != self.ph.last.device.is_some() {
+                self.phone_refresh_lists();
+            }
+            self.ph.last = st;
         }
     }
 
