@@ -220,11 +220,18 @@ pub struct Instance {
 
 /// `Ok(Some)` = somos a primeira instância; `Ok(None)` = já havia uma aberta (ela foi
 /// chamada para aparecer e esta deve sair).
-pub fn single_instance(data_dir: &Path) -> std::io::Result<Option<Instance>> {
+/// `wait`: quanto esperar a outra cópia soltar a trava (reinício depois de atualizar).
+pub fn single_instance(data_dir: &Path, wait: Duration) -> std::io::Result<Option<Instance>> {
     std::fs::create_dir_all(data_dir)?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(data_dir.join("instance.lock"))?;
     let port_file = data_dir.join("instance.port");
-    match lock.try_lock() {
+    let until = std::time::Instant::now() + wait;
+    let mut r = lock.try_lock();
+    while matches!(r, Err(std::fs::TryLockError::WouldBlock)) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+        r = lock.try_lock();
+    }
+    match r {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
             if let Ok(p) = std::fs::read_to_string(&port_file)
@@ -264,14 +271,20 @@ mod tests {
     #[test]
     fn segunda_instancia_chama_a_primeira() {
         let d = tempfile::tempdir().unwrap();
-        let first = single_instance(d.path()).unwrap();
+        let first = single_instance(d.path(), Duration::ZERO).unwrap();
         assert!(first.is_some());
         let mut rx = chan().rx.lock().unwrap().take().unwrap();
-        assert!(single_instance(d.path()).unwrap().is_none(), "a segunda não abre");
+        assert!(single_instance(d.path(), Duration::ZERO).unwrap().is_none(), "a segunda não abre");
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let got = rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), rx.recv()).await });
         assert_eq!(got.ok().flatten(), Some(TrayEvent::Open), "a primeira foi chamada");
-        drop(first);
-        assert!(single_instance(d.path()).unwrap().is_some(), "fechou a primeira: pode abrir de novo");
+        // reinício: a nova espera a antiga soltar a trava
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(first);
+        });
+        let d2 = d.path().to_path_buf();
+        assert!(single_instance(&d2, Duration::from_secs(5)).unwrap().is_some(), "esperou a primeira fechar");
+        t.join().unwrap();
     }
 }

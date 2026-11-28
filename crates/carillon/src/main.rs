@@ -47,9 +47,12 @@ pub fn main() -> iced::Result {
     }
     // uma instância só: a segunda chama a primeira para a frente e sai
     let data_dir = carillon_core::Config::from_env().data_dir;
-    match tray::single_instance(&data_dir) {
+    // reiniciado pela atualização: espera a cópia antiga soltar a trava (em vez de
+    // chamá-la para a frente e sair, o que deixava o app fechado ou travado)
+    let restarted = std::env::args().any(|a| a == RESTARTED_ARG);
+    match tray::single_instance(&data_dir, if restarted { Duration::from_secs(20) } else { Duration::ZERO }) {
         Ok(Some(i)) => {
-            let _ = INSTANCE.set(i);
+            *INSTANCE.lock().unwrap() = Some(i);
         }
         Ok(None) => return Ok(()),
         Err(e) => eprintln!("trava de instância: {e}"),
@@ -66,7 +69,21 @@ pub fn main() -> iced::Result {
         .run()
 }
 
-static INSTANCE: std::sync::OnceLock<tray::Instance> = std::sync::OnceLock::new();
+static INSTANCE: std::sync::Mutex<Option<tray::Instance>> = std::sync::Mutex::new(None);
+const RESTARTED_ARG: &str = "--reiniciado";
+
+/// Saindo: se alguma thread (áudio, captura, bandeja...) segurar o processo, sai à força
+/// depois de alguns segundos em vez de ficar uma janela congelada.
+fn exit_watchdog() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(6));
+            tracing::warn!("saída demorando: encerrando à força");
+            std::process::exit(0);
+        });
+    });
+}
 
 fn main_window() -> window::Settings {
     window::Settings {
@@ -273,6 +290,8 @@ enum Modal {
 #[derive(Default)]
 struct App {
     node: Option<Node>,
+    booted: Option<Instant>,
+    relaunching: bool,
     /// Janela principal (None = escondido na bandeja).
     pub(crate) window: Option<window::Id>,
     /// O sistema tem bandeja (dá para minimizar para lá).
@@ -342,7 +361,7 @@ fn node_worker() -> impl iced::futures::Stream<Item = Msg> {
 
 impl App {
     fn boot() -> (Self, Task<Msg>) {
-        let mut app = App { focused: true, ..Default::default() };
+        let mut app = App { focused: true, booted: Some(Instant::now()), ..Default::default() };
         autostart::sync_version();
         let mut tasks = vec![];
         app.tray = tray::start();
@@ -582,22 +601,34 @@ impl App {
 
     /// Reabre o app (depois de importar backup: troca a identidade do aparelho).
     fn relaunch(&self) -> Task<Msg> {
+        self.stop_media_for_exit();
+        exit_watchdog();
         let node = self.node.clone();
         Task::future(async move {
             if let Some(n) = node {
                 let _ = tokio::time::timeout(Duration::from_secs(2), n.shutdown()).await;
             }
+            // solta a trava de instância; a cópia nova espera por ela
+            INSTANCE.lock().unwrap().take();
             if let Some(exe) = update::exe() {
-                let _ = std::process::Command::new(exe).spawn();
+                let mut c = std::process::Command::new(exe);
+                c.arg(RESTARTED_ARG);
+                // AppImage: a cópia nova não pode herdar o ponto de montagem da antiga
+                c.env_remove("APPIMAGE").env_remove("APPDIR").env_remove("ARGV0").env_remove("OWD").env_remove("CARILLON_TEST_RELAUNCH");
+                if let Err(e) = c.spawn() {
+                    tracing::warn!("reiniciar: {e}");
+                }
             }
         })
         .then(|_| iced::exit())
     }
 
-    /// Avisa os amigos (fecha as conexões) antes de sair.
-    fn quit(&self) -> Task<Msg> {
+    fn stop_media_for_exit(&self) {
         if let Some(s) = &self.sc.sharer {
             s.stop();
+        }
+        if let Some(c) = &self.sc.camera {
+            c.stop();
         }
         if let Some(n) = &self.node {
             n.voice_leave();
@@ -605,6 +636,12 @@ impl App {
         if let Some(e) = &self.vc.engine {
             e.stop();
         }
+    }
+
+    /// Avisa os amigos (fecha as conexões) antes de sair.
+    fn quit(&self) -> Task<Msg> {
+        self.stop_media_for_exit();
+        exit_watchdog();
         match self.node.clone() {
             Some(n) => Task::future(async move {
                 let _ = tokio::time::timeout(Duration::from_secs(2), n.shutdown()).await;
@@ -870,6 +907,15 @@ impl App {
             }
             Msg::Node(e) => self.on_event(e),
             Msg::Tick => {
+                // teste do "Reiniciar" (atualização) sem precisar de uma versão nova
+                if let Ok(s) = std::env::var("CARILLON_TEST_RELAUNCH")
+                    && let Ok(s) = s.parse::<u64>()
+                    && self.booted.is_some_and(|t| t.elapsed() > Duration::from_secs(s))
+                    && !self.relaunching
+                {
+                    self.relaunching = true;
+                    return self.relaunch();
+                }
                 self.typing.retain(|_, t| t.elapsed() < Duration::from_secs(6));
                 self.gtyping.retain(|_, t| t.elapsed() < Duration::from_secs(6));
                 self.toasts.retain(|t| t.danger || t.at.elapsed() < Duration::from_secs(6));
