@@ -7,10 +7,12 @@
 use anyhow::{Result, bail};
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
+
+use crate::identity::{DeviceCert, Revocation};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub const ALPN: &[u8] = b"carillon/1";
-pub const PROTO_VERSION: u32 = 1;
+pub const ALPN: &[u8] = b"carillon/2";
+pub const PROTO_VERSION: u32 = 2;
 
 pub const STREAM_CONTROL: u8 = 1;
 pub const STREAM_FILE: u8 = 2;
@@ -30,7 +32,25 @@ pub struct FileMeta {
 pub enum Wire {
     /// Primeiro quadro de cada lado.
     /// `code`: código de amizade atual de quem manda (endereços para rediscar).
-    Hello { version: u32, nick: String, avatar: Vec<u8>, code: String },
+    /// `cert`: prova de que este aparelho pertence à conta. `nonce`: muda a
+    /// cada vez que o app abre (detecta duas cópias do mesmo aparelho).
+    Hello {
+        version: u32,
+        nick: String,
+        avatar: Vec<u8>,
+        code: String,
+        cert: DeviceCert,
+        revocation: Option<Revocation>,
+        nonce: u64,
+    },
+    /// Certificado novo e/ou revogação (depois de "revogar outros aparelhos").
+    Identity { cert: DeviceCert, revocation: Option<Revocation> },
+    /// Aparelho novo pedindo o histórico da conversa (até `limit` mensagens).
+    HistoryRequest { limit: u32 },
+    /// Pedaço do histórico, do ponto de vista de quem manda.
+    History { items: Vec<HistItem>, done: bool },
+    /// "Vi duas cópias do seu aparelho ao mesmo tempo."
+    CloneWarning,
     /// "Quero ser seu amigo" (enviado logo após o Hello por quem adicionou).
     FriendRequest,
     /// Pedido aceito.
@@ -47,6 +67,17 @@ pub enum Wire {
     Delete { id: MsgId },
     /// Está digitando.
     Typing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistItem {
+    pub id: MsgId,
+    pub ts: i64,
+    pub body: String,
+    pub file: Option<FileMeta>,
+    /// Escrita por quem está mandando o histórico.
+    pub by_sender: bool,
+    pub deleted: bool,
 }
 
 /// Pedido de arquivo num stream próprio.

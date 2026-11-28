@@ -15,6 +15,10 @@ use carillon_core::{Config, Event, FriendState, Node};
 async fn main() -> anyhow::Result<()> {
     let nick = std::env::args().nth(1).unwrap_or_else(|| "Sininho".into());
     let (node, mut rx) = Node::start(Config::from_env()).await?;
+    if !node.has_account() {
+        let phrase = std::env::var("BOT_PHRASE").unwrap_or_else(|_| carillon_core::new_phrase());
+        node.create_account(&phrase, false)?;
+    }
     node.set_profile(&nick, None)?;
     if let Ok(p) = std::env::var("BOT_AVATAR") {
         node.set_profile(&nick, Some(carillon_core::make_avatar(p.as_ref())?))?;
@@ -24,7 +28,7 @@ async fn main() -> anyhow::Result<()> {
     println!("{}", node.my_code());
     if let Ok(code) = std::env::var("BOT_ADD") {
         match node.add_friend(&code) {
-            Ok(n) => eprintln!("pedido enviado para {n}"),
+            Ok(msg) => eprintln!("{msg}"),
             Err(e) => eprintln!("add: {e:#}"),
         }
     }

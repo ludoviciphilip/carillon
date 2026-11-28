@@ -1,0 +1,33 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p carillon-core
+      - run: cargo build --release -p carillon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: carillon-linux
+          path: target/release/carillon
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p carillon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: carillon-windows
+          path: target/release/carillon.exe

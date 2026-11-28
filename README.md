@@ -14,10 +14,32 @@ scripts/
   shots.sh          capturas automáticas da interface
 ```
 
-## Fase 1 (atual): amigos, mensagens e arquivos
+## Contas: frase de recuperação + aparelhos
 
-- Identidade = chave ed25519 gerada no primeiro uso (`identity.key`); o ID nunca muda.
-- Amizade por código `CAR…` (ID + endereços + apelido). Pedido → aceitar/recusar.
+Sem servidor, a conta é uma chave. Desde o protocolo `carillon/2`:
+
+- **Conta** = chave mestra derivada de uma frase BIP39 de 24 palavras. A mestra
+  **nunca é gravada no disco**: só existe enquanto a frase é digitada.
+  O ID da conta (chave pública) é o que os amigos guardam.
+- **Aparelho** = chave do iroh (`identity.key`), com um certificado
+  (`account.bin`) assinado pela mestra: "este aparelho é da conta X".
+  Todo Hello leva o certificado e é verificado.
+- **PC novo / formatado**: digita a frase, adiciona um amigo pelo código; ele
+  reconhece a conta (sem novo aceite) e devolve o histórico da conversa.
+- **Revogar outros aparelhos** (pede a frase): assina um aviso "certificados
+  anteriores a agora não valem". Ele se espalha pelos amigos, que derrubam e
+  recusam os aparelhos antigos — perdido, roubado ou clonado.
+- **Clone detectado**: cada execução manda um nonce; duas cópias do mesmo
+  aparelho online ao mesmo tempo geram alerta dos dois lados.
+- **Backup `.carillon`**: amigos, conversas e a chave do aparelho, cifrados com
+  senha (Argon2id + XChaCha20-Poly1305). Restaurar = o aparelho se muda de PC.
+- Instalações da fase 1 (sem conta) ganham a frase na primeira abertura; as
+  amizades antigas (guardadas pela chave do aparelho) migram para a conta
+  quando o amigo conecta.
+
+## Fase 1: amigos, mensagens e arquivos
+
+- Amizade por código `CAR…` (aparelho + conta + endereços + apelido). Pedido → aceitar/recusar.
   Se os dois se adicionam, vira amizade direto.
 - Uma conexão QUIC por amigo; presença online/offline, "digitando…", caminho
   (P2P direto ou relay) e latência no topo da conversa.

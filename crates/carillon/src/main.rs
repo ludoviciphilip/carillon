@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 //! Carillon: amigos, mensagens e arquivos de PC para PC.
 
+mod account;
 mod style;
 mod ui;
 
@@ -79,6 +80,19 @@ struct Draft {
     avatar_handle: Option<image::Handle>,
     no_relay: bool,
     error: Option<String>,
+    /// Subformulário de segurança aberto.
+    sec: Option<Sec>,
+    pw1: String,
+    pw2: String,
+    phrase: String,
+    sec_msg: Option<Result<String, String>>,
+    busy: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sec {
+    Export,
+    Revoke,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +139,15 @@ enum Msg {
     AvatarPicked(Option<PathBuf>),
     SaveDraft,
     DismissToast(u64),
+    Acct(account::AcctMsg),
+    SecOpen(Option<Sec>),
+    SecPw1(String),
+    SecPw2(String),
+    SecPhrase(String),
+    SecExport,
+    SecExportTo(Option<PathBuf>),
+    SecRevoke,
+    SecDone(Result<String, String>),
 }
 
 /// O que havia na área de transferência no Ctrl+V.
@@ -182,11 +205,12 @@ struct Toast {
     id: u64,
     text: String,
     at: Instant,
+    danger: bool,
 }
 
 enum Modal {
     Settings(Draft),
-    Onboarding(Draft),
+    Account(Box<account::AccountFlow>),
     ConfirmRemove(EndpointId),
 }
 
@@ -361,10 +385,17 @@ impl App {
 
     fn toast(&mut self, t: impl Into<String>) {
         self.toast_seq += 1;
-        self.toasts.push(Toast { id: self.toast_seq, text: t.into(), at: Instant::now() });
+        self.toasts.push(Toast { id: self.toast_seq, text: t.into(), at: Instant::now(), danger: false });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
+    }
+
+    /// Aviso de segurança: vermelho e fica até fechar.
+    fn alert(&mut self, t: String) {
+        self.toast_seq += 1;
+        self.toasts.push(Toast { id: self.toast_seq, text: t, at: Instant::now(), danger: true });
+        notify("Carillon: atenção", &self.toasts.last().unwrap().text.clone());
     }
 
     fn friend(&self, id: &EndpointId) -> Option<&Friend> {
@@ -397,6 +428,21 @@ impl App {
         }
     }
 
+    /// Reabre o app (depois de importar backup: troca a identidade do aparelho).
+    fn relaunch(&self) -> Task<Msg> {
+        let node = self.node.clone();
+        Task::future(async move {
+            if let Some(n) = node {
+                let _ = tokio::time::timeout(Duration::from_secs(2), n.shutdown()).await;
+            }
+            let exe = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok());
+            if let Some(exe) = exe {
+                let _ = std::process::Command::new(exe).spawn();
+            }
+        })
+        .then(|_| iced::exit())
+    }
+
     /// Avisa os amigos (fecha as conexões) antes de sair.
     fn quit(&self) -> Task<Msg> {
         match self.node.clone() {
@@ -415,6 +461,12 @@ impl App {
             avatar_handle: self.me_avatar.clone(),
             no_relay: self.node.as_ref().is_some_and(|n| n.no_relay()),
             error: None,
+            sec: None,
+            pw1: String::new(),
+            pw2: String::new(),
+            phrase: String::new(),
+            sec_msg: None,
+            busy: false,
         }
     }
 
@@ -438,8 +490,17 @@ impl App {
                         .unwrap_or(View::Friends(Tab::Online)),
                     _ => View::Friends(if self.friends.is_empty() { Tab::Add } else { Tab::Online }),
                 };
-                if !onboarded {
-                    self.modal = Some(Modal::Onboarding(self.draft()));
+                let has_account = self.node.as_ref().is_some_and(|n| n.has_account());
+                if !has_account {
+                    let (nick, av) = (self.me_nick.clone(), self.me_avatar.clone());
+                    let nick = if onboarded { nick } else { String::new() };
+                    let mut flow = account::AccountFlow::new(onboarded, nick, av);
+                    if let Ok(v) = std::env::var("CARILLON_START_VIEW")
+                        && let Some(step) = v.strip_prefix("acct-")
+                    {
+                        flow.jump(step);
+                    }
+                    self.modal = Some(Modal::Account(Box::new(flow)));
                 } else if std::env::var("CARILLON_START_VIEW").as_deref() == Ok("settings") {
                     self.modal = Some(Modal::Settings(self.draft()));
                 }
@@ -459,7 +520,7 @@ impl App {
             Msg::Node(e) => self.on_event(e),
             Msg::Tick => {
                 self.typing.retain(|_, t| t.elapsed() < Duration::from_secs(6));
-                self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(5));
+                self.toasts.retain(|t| t.danger || t.at.elapsed() < Duration::from_secs(6));
                 if let (Some(n), Some(View::Dm(p))) = (&self.node, self.view) {
                     self.path = n.path_info(&p);
                 }
@@ -521,9 +582,9 @@ impl App {
             Msg::AddFriend => {
                 let Some(n) = &self.node else { return Task::none() };
                 self.add_status = Some(match n.add_friend(&self.add_code) {
-                    Ok(nick) => {
+                    Ok(msg) => {
                         self.add_code.clear();
-                        Ok(format!("Pedido enviado para {nick}. Assim que {nick} aceitar, vocês podem conversar."))
+                        Ok(msg)
                     }
                     Err(e) => Err(format!("{e:#}")),
                 });
@@ -718,14 +779,14 @@ impl App {
                 Task::none()
             }
             Msg::CloseModal => {
-                if let Some(Modal::Onboarding(_)) = self.modal {
+                if let Some(Modal::Account(_)) = self.modal {
                     return Task::none();
                 }
                 self.modal = None;
                 Task::none()
             }
             Msg::DraftNick(s) => {
-                if let Some(Modal::Settings(d) | Modal::Onboarding(d)) = &mut self.modal {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
                     d.nick = s.chars().take(32).collect();
                     d.error = None;
                 }
@@ -747,22 +808,140 @@ impl App {
             })
             .map(Msg::AvatarPicked),
             Msg::AvatarPicked(p) => {
-                if let Some(p) = p
-                    && let Some(Modal::Settings(d) | Modal::Onboarding(d)) = &mut self.modal
-                {
-                    match carillon_core::make_avatar(&p) {
+                let Some(p) = p else { return Task::none() };
+                let res = carillon_core::make_avatar(&p);
+                match &mut self.modal {
+                    Some(Modal::Settings(d)) => match res {
                         Ok(bytes) => {
                             d.avatar_handle = Some(image::Handle::from_bytes(bytes.clone()));
                             d.avatar = Some(bytes);
                         }
                         Err(e) => d.error = Some(format!("Não consegui abrir a imagem: {e}")),
+                    },
+                    Some(Modal::Account(f)) => match res {
+                        Ok(bytes) => {
+                            f.avatar_handle = Some(image::Handle::from_bytes(bytes.clone()));
+                            f.avatar = Some(bytes);
+                        }
+                        Err(e) => f.error = Some(format!("Não consegui abrir a imagem: {e}")),
+                    },
+                    _ => {}
+                }
+                Task::none()
+            }
+            Msg::Acct(m) => {
+                let (Some(n), Some(Modal::Account(f))) = (self.node.clone(), &mut self.modal) else {
+                    return Task::none();
+                };
+                match f.update(m, &n) {
+                    account::Outcome::Stay(t) => t,
+                    account::Outcome::Done(msg) => {
+                        self.modal = None;
+                        self.reload_friends();
+                        self.toast(msg);
+                        Task::none()
                     }
+                    account::Outcome::Relaunch => self.relaunch(),
+                }
+            }
+            Msg::SecOpen(s) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.sec = s;
+                    d.sec_msg = None;
+                    d.pw1.clear();
+                    d.pw2.clear();
+                    d.phrase.clear();
+                }
+                Task::none()
+            }
+            Msg::SecPw1(s) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.pw1 = s;
+                    d.sec_msg = None;
+                }
+                Task::none()
+            }
+            Msg::SecPw2(s) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.pw2 = s;
+                    d.sec_msg = None;
+                }
+                Task::none()
+            }
+            Msg::SecPhrase(s) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.phrase = s;
+                    d.sec_msg = None;
+                }
+                Task::none()
+            }
+            Msg::SecExport => {
+                let Some(Modal::Settings(d)) = &mut self.modal else { return Task::none() };
+                if let Err(e) = carillon_core::backup::check_password(&d.pw1) {
+                    d.sec_msg = Some(Err(format!("Senha fraca: {e}.")));
+                    return Task::none();
+                }
+                if d.pw1 != d.pw2 {
+                    d.sec_msg = Some(Err("As senhas não batem.".into()));
+                    return Task::none();
+                }
+                let name = chrono::Local::now().format("carillon-%Y-%m-%d.carillon").to_string();
+                Task::future(async move {
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Salvar backup do Carillon")
+                        .set_file_name(name)
+                        .add_filter("Backup do Carillon", &["carillon"])
+                        .save_file()
+                        .await
+                        .map(|f| f.path().to_path_buf())
+                })
+                .map(Msg::SecExportTo)
+            }
+            Msg::SecExportTo(p) => {
+                let (Some(p), Some(n), Some(Modal::Settings(d))) = (p, self.node.clone(), &mut self.modal) else {
+                    return Task::none();
+                };
+                let p = if p.extension().is_none() { p.with_extension("carillon") } else { p };
+                d.busy = true;
+                let pw = d.pw1.clone();
+                Task::future(async move {
+                    n.export_backup(&p, &pw)
+                        .await
+                        .map(|_| format!("Backup salvo em {}. Guarde o arquivo e a senha em lugares diferentes.", p.display()))
+                        .map_err(|e| format!("{e:#}"))
+                })
+                .map(Msg::SecDone)
+            }
+            Msg::SecRevoke => {
+                let (Some(n), Some(Modal::Settings(d))) = (self.node.clone(), &mut self.modal) else {
+                    return Task::none();
+                };
+                d.sec_msg = Some(
+                    n.revoke_other_devices(&d.phrase)
+                        .map(|_| "Pronto: só este aparelho vale agora. Os outros param de conectar assim que seus amigos receberem o aviso.".to_string())
+                        .map_err(|e| format!("{e:#}")),
+                );
+                if matches!(d.sec_msg, Some(Ok(_))) {
+                    d.phrase.clear();
+                    d.sec = None;
+                }
+                Task::none()
+            }
+            Msg::SecDone(r) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.busy = false;
+                    if r.is_ok() {
+                        d.sec = None;
+                        d.pw1.clear();
+                        d.pw2.clear();
+                    }
+                    d.sec_msg = Some(r);
                 }
                 Task::none()
             }
             Msg::SaveDraft => {
                 let Some(n) = self.node.clone() else { return Task::none() };
-                let Some(Modal::Settings(d) | Modal::Onboarding(d)) = &mut self.modal else {
+                let Some(Modal::Settings(d)) = &mut self.modal else {
                     return Task::none();
                 };
                 if let Err(e) = n.set_profile(&d.nick, d.avatar.clone()) {
@@ -772,9 +951,6 @@ impl App {
                 let relay_changed = d.no_relay != n.no_relay();
                 if relay_changed {
                     let _ = n.set_no_relay(d.no_relay);
-                }
-                if matches!(self.modal, Some(Modal::Onboarding(_))) {
-                    let _ = n.set_onboarded();
                 }
                 self.modal = None;
                 self.reload_friends();
@@ -856,6 +1032,18 @@ impl App {
                 let _ = opener::reveal(&path);
             }
             Event::Notice(s) => self.toast(s),
+            Event::Security(s) => self.alert(s),
+            Event::Account => self.reload_friends(),
+            Event::History { peer, count } => {
+                if count > 0 {
+                    let nick = self.friend(&peer).map(|f| f.nick.clone()).unwrap_or_default();
+                    self.toast(format!("{count} mensagens recuperadas da conversa com {nick}"));
+                }
+                if self.view == Some(View::Dm(peer)) {
+                    self.reload_messages();
+                    return to_bottom();
+                }
+            }
         }
         Task::none()
     }
@@ -1039,7 +1227,7 @@ impl App {
             (Some(false), _) => ("Sem relay: só direto", WARN),
             (None, _) => ("Conectando…", MUTED),
         };
-        let me_av: Element<_> = match self.node.as_ref().map(|n| n.id()) {
+        let me_av: Element<_> = match self.node.as_ref().map(|n| n.user_id().unwrap_or(n.id())) {
             Some(id) => avatar_presence(self.me_avatar.as_ref(), &self.me_nick, &id, 36.0, true, USER_PANEL),
             None => space().into(),
         };
@@ -1477,7 +1665,7 @@ impl App {
     }
 
     fn message_view<'a>(&'a self, f: &'a Friend, m: &'a Message, grouped: bool) -> Element<'a, Msg> {
-        let me_id = self.node.as_ref().map(|n| n.id()).unwrap_or(f.id);
+        let me_id = self.node.as_ref().map(|n| n.user_id().unwrap_or(n.id())).unwrap_or(f.id);
         let (nick, av, id) = if m.outgoing {
             (self.me_nick.as_str(), self.me_avatar.as_ref(), me_id)
         } else {
@@ -1707,7 +1895,10 @@ impl App {
 
     fn modal_view<'a>(&'a self, m: &'a Modal) -> Element<'a, Msg> {
         let inner: Element<_> = match m {
-            Modal::Onboarding(d) => self.profile_form(d, true),
+            Modal::Account(f) => match &self.node {
+                Some(n) => f.view(n),
+                None => space().into(),
+            },
             Modal::Settings(d) => self.profile_form(d, false),
             Modal::ConfirmRemove(id) => {
                 let nick = self.friend(id).map(|f| f.nick.clone()).unwrap_or_default();
@@ -1739,7 +1930,7 @@ impl App {
     }
 
     fn profile_form<'a>(&'a self, d: &'a Draft, onboarding: bool) -> Element<'a, Msg> {
-        let id = self.node.as_ref().map(|n| n.id());
+        let id = self.node.as_ref().map(|n| n.user_id().unwrap_or(n.id()));
         let av: Element<_> = match id {
             Some(id) => avatar(d.avatar_handle.as_ref(), if d.nick.is_empty() { "?" } else { &d.nick }, &id, 84.0),
             None => space().into(),
@@ -1820,7 +2011,7 @@ impl App {
             col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
             col = col.push(
                 column![
-                    text("SEU ID (NUNCA MUDA)").size(11).font(SEMIBOLD).color(FAINT),
+                    text("ID DA SUA CONTA (NUNCA MUDA)").size(11).font(SEMIBOLD).color(FAINT),
                     text(id.map(|i| i.to_string()).unwrap_or_default())
                         .size(12)
                         .color(MUTED)
@@ -1839,6 +2030,8 @@ impl App {
                 ]
                 .spacing(6),
             );
+            col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
+            col = col.push(self.security_view(d));
         }
         col = col.push(err);
         col = col.push(row![
@@ -1848,7 +2041,125 @@ impl App {
                 .style(btn_primary)
                 .on_press_maybe((!d.nick.trim().is_empty()).then_some(Msg::SaveDraft)),
         ]);
-        container(col).padding(26).width(520).style(modal_card).into()
+        container(scrollable(container(col).padding(iced::Padding { right: 12.0, ..Default::default() })).style(scroll))
+            .padding(iced::Padding { top: 26.0, bottom: 26.0, left: 26.0, right: 14.0 })
+            .width(560)
+            .max_height(700)
+            .style(modal_card)
+            .into()
+    }
+
+    fn security_view<'a>(&'a self, d: &'a Draft) -> Element<'a, Msg> {
+        let (dev_name, since) = self
+            .node
+            .as_ref()
+            .and_then(|n| n.device_info())
+            .map(|(n, t)| (n, ui::fmt_time(t)))
+            .unwrap_or_default();
+        let mut col = column![
+            text("SEGURANÇA").size(11).font(SEMIBOLD).color(FAINT),
+            row![
+                icon(&ICONS.check, 16.0, GOOD),
+                column![
+                    text(format!("Este aparelho: {dev_name}")).size(14).font(MEDIUM),
+                    text(format!("Autorizado pela sua frase {since}")).size(12).color(MUTED),
+                ]
+                .spacing(1),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(10);
+        match d.sec {
+            None => {
+                col = col.push(
+                    row![
+                        button(row![icon(&ICONS.download, 15.0, TEXT), text("Exportar backup").size(13).font(MEDIUM)].spacing(7).align_y(Alignment::Center))
+                            .padding([8, 12])
+                            .style(btn_secondary)
+                            .on_press(Msg::SecOpen(Some(Sec::Export))),
+                        button(row![icon(&ICONS.x, 15.0, BAD), text("Revogar outros aparelhos").size(13).font(MEDIUM)].spacing(7).align_y(Alignment::Center))
+                            .padding([8, 12])
+                            .style(btn_danger)
+                            .on_press(Msg::SecOpen(Some(Sec::Revoke))),
+                    ]
+                    .spacing(8),
+                );
+            }
+            Some(Sec::Export) => {
+                col = col.push(
+                    container(
+                        column![
+                            text("Exportar backup").size(15).font(SEMIBOLD),
+                            text("Um arquivo .carillon com seus amigos, conversas e a chave deste aparelho, trancado por uma senha. Serve para formatar o PC sem perder nada.")
+                                .size(12)
+                                .color(MUTED),
+                            text_input("Senha (mínimo 8 caracteres)", &d.pw1)
+                                .secure(true)
+                                .on_input(Msg::SecPw1)
+                                .padding([10, 12])
+                                .size(14)
+                                .style(style::input),
+                            text_input("Repita a senha", &d.pw2)
+                                .secure(true)
+                                .on_input(Msg::SecPw2)
+                                .on_submit(Msg::SecExport)
+                                .padding([10, 12])
+                                .size(14)
+                                .style(style::input),
+                            row![
+                                space::horizontal(),
+                                button(text("Cancelar").size(13)).padding([8, 14]).style(btn_secondary).on_press(Msg::SecOpen(None)),
+                                button(text(if d.busy { "Salvando…" } else { "Escolher onde salvar" }).size(13).font(SEMIBOLD))
+                                    .padding([8, 14])
+                                    .style(btn_primary)
+                                    .on_press_maybe((!d.busy && !d.pw1.is_empty()).then_some(Msg::SecExport)),
+                            ]
+                            .spacing(8),
+                        ]
+                        .spacing(10),
+                    )
+                    .padding(14)
+                    .style(card),
+                );
+            }
+            Some(Sec::Revoke) => {
+                col = col.push(
+                    container(
+                        column![
+                            text("Revogar outros aparelhos").size(15).font(SEMIBOLD),
+                            text("Todos os outros PCs da sua conta (perdidos, roubados ou cópias) deixam de ser aceitos pelos seus amigos. Este continua. Para provar que a conta é sua, digite a frase de recuperação.")
+                                .size(12)
+                                .color(MUTED),
+                            text_input("as 24 palavras da sua frase", &d.phrase)
+                                .on_input(Msg::SecPhrase)
+                                .on_submit(Msg::SecRevoke)
+                                .padding([10, 12])
+                                .size(14)
+                                .style(style::input),
+                            row![
+                                space::horizontal(),
+                                button(text("Cancelar").size(13)).padding([8, 14]).style(btn_secondary).on_press(Msg::SecOpen(None)),
+                                button(text("Revogar").size(13).font(SEMIBOLD))
+                                    .padding([8, 14])
+                                    .style(btn_danger)
+                                    .on_press_maybe((!d.phrase.trim().is_empty()).then_some(Msg::SecRevoke)),
+                            ]
+                            .spacing(8),
+                        ]
+                        .spacing(10),
+                    )
+                    .padding(14)
+                    .style(card),
+                );
+            }
+        }
+        match &d.sec_msg {
+            Some(Ok(s)) => col = col.push(text(s.clone()).size(13).color(GOOD)),
+            Some(Err(s)) => col = col.push(text(s.clone()).size(13).color(BAD)),
+            None => {}
+        }
+        col.into()
     }
 
     fn toasts_view(&self) -> Element<'_, Msg> {
@@ -1857,16 +2168,16 @@ impl App {
             col = col.push(
                 container(
                     row![
-                        icon(&ICONS.bell, 16.0, ACCENT),
+                        icon(&ICONS.bell, 16.0, if t.danger { BAD } else { ACCENT }),
                         text(t.text.clone()).size(13),
                         button(icon(&ICONS.x, 14.0, MUTED)).padding(4).style(btn_ghost).on_press(Msg::DismissToast(t.id)),
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
                 )
+                .style(if t.danger { toast_danger } else { toast })
                 .padding([10, 12])
                 .max_width(420)
-                .style(toast),
             );
         }
         container(col)

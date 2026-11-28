@@ -1,31 +1,51 @@
-//! Codigo de convite do Carillon: `CAR` + Crockford base32 de um blob binario
-//! versionado com CRC16. Carrega o EndpointId (chave publica ed25519), a URL do
-//! relay (opcional), os enderecos IP diretos e o nick de quem hospeda.
+//! Código de amizade: `CAR` + Crockford base32 de um blob binário versionado
+//! com CRC16.
+//!
+//! v2: conta (chave pública da mestra), aparelho, endereços diretos, relay
+//! (só se for um relay próprio; os da n0 são achados pelo ID) e apelido.
+//! v1 (fase 0/1, sem conta) ainda é lido para migrar amizades antigas.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::{Result, bail, ensure};
-use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
+use iroh::{EndpointAddr, EndpointId, PublicKey, RelayUrl, TransportAddr};
+
+use crate::identity::UserId;
 
 const PREFIX: &str = "CAR";
-const VERSION: u8 = 1;
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 #[derive(Debug, Clone)]
 pub struct Invite {
+    /// Aparelho + como alcançá-lo.
     pub addr: EndpointAddr,
+    /// Conta dona do aparelho (`None` em códigos v1).
+    pub user: Option<UserId>,
     pub nick: String,
+}
+
+fn is_n0_relay(u: &RelayUrl) -> bool {
+    u.host_str().is_some_and(|h| h.trim_end_matches('.').ends_with(".iroh.link"))
 }
 
 impl Invite {
     pub fn encode(&self) -> String {
-        let mut b = vec![VERSION];
+        let mut b = vec![2u8];
         b.extend_from_slice(self.addr.id.as_bytes());
-        let relay = self.addr.relay_urls().next().map(|u| u.to_string()).unwrap_or_default();
+        match &self.user {
+            Some(u) => b.extend_from_slice(u.as_bytes()),
+            None => b.extend_from_slice(&[0u8; 32]),
+        }
+        let relay = self
+            .addr
+            .relay_urls()
+            .find(|u| !is_n0_relay(u))
+            .map(|u| u.to_string())
+            .unwrap_or_default();
         let relay = relay.as_bytes();
         b.push(relay.len().min(255) as u8);
         b.extend_from_slice(&relay[..relay.len().min(255)]);
-        let ips: Vec<&SocketAddr> = self.addr.ip_addrs().take(16).collect();
+        let ips: Vec<&SocketAddr> = self.addr.ip_addrs().take(12).collect();
         b.push(ips.len() as u8);
         for a in ips {
             match a.ip() {
@@ -64,8 +84,14 @@ impl Invite {
         );
         let mut r = Reader { b: data, i: 0 };
         let ver = r.u8()?;
-        ensure!(ver == VERSION, "versão de código {ver} não suportada");
+        ensure!(ver == 1 || ver == 2, "código de uma versão mais nova do Carillon: atualize o app");
         let id = EndpointId::from_bytes(r.take(32)?.try_into()?)?;
+        let user = if ver >= 2 {
+            let u: [u8; 32] = r.take(32)?.try_into()?;
+            if u == [0u8; 32] { None } else { Some(PublicKey::from_bytes(&u)?) }
+        } else {
+            None
+        };
         let mut addr = EndpointAddr::new(id);
         let rl = r.u8()? as usize;
         if rl > 0 {
@@ -84,7 +110,7 @@ impl Invite {
         }
         let nl = r.u8()? as usize;
         let nick = String::from_utf8_lossy(r.take(nl)?).into_owned();
-        Ok(Invite { addr, nick })
+        Ok(Invite { addr, user, nick })
     }
 }
 
@@ -163,19 +189,33 @@ mod tests {
     #[test]
     fn roundtrip() {
         let key = iroh::SecretKey::generate();
+        let user = iroh::SecretKey::generate().public();
         let addr = EndpointAddr::new(key.public())
             .with_relay_url("https://relay.example.org./".parse().unwrap())
             .with_ip_addr("192.168.0.10:51234".parse().unwrap())
             .with_ip_addr("[2804:14c::1]:51234".parse().unwrap());
-        let inv = Invite { addr: addr.clone(), nick: "Luís".into() };
+        let inv = Invite { addr: addr.clone(), user: Some(user), nick: "Luís".into() };
         let code = inv.encode();
         assert!(code.starts_with("CAR"));
         let back = Invite::decode(&code.to_lowercase()).unwrap();
         assert_eq!(back.addr, addr);
+        assert_eq!(back.user, Some(user));
         assert_eq!(back.nick, "Luís");
         let mut bad = code.clone();
         bad.pop();
         bad.push(if code.ends_with('0') { '1' } else { '0' });
         assert!(Invite::decode(&bad).is_err());
+    }
+
+    #[test]
+    fn relay_da_n0_fica_fora() {
+        let key = iroh::SecretKey::generate();
+        let addr = EndpointAddr::new(key.public())
+            .with_relay_url("https://use1-1.relay.n0.iroh.link./".parse().unwrap())
+            .with_ip_addr("[2804:14c::1]:51234".parse().unwrap());
+        let code = Invite { addr, user: None, nick: "x".into() }.encode();
+        let back = Invite::decode(&code).unwrap();
+        assert_eq!(back.addr.relay_urls().count(), 0);
+        assert!(code.len() < 150, "código com {} caracteres", code.len());
     }
 }

@@ -103,6 +103,16 @@ pub fn toast(_: &Theme) -> container::Style {
     }
 }
 
+pub fn toast_danger(_: &Theme) -> container::Style {
+    container::Style {
+        background: Some(rgb(0x2c1a1f).into()),
+        border: Border { radius: 12.0.into(), width: 1.0, color: rgba(0xff6f6f, 0.55) },
+        shadow: Shadow { color: rgba(0x000000, 0.5), offset: Vector::new(0.0, 8.0), blur_radius: 24.0 },
+        text_color: Some(TEXT),
+        ..Default::default()
+    }
+}
+
 pub fn badge(c: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(c.into()),

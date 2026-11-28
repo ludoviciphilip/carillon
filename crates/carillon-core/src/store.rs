@@ -49,6 +49,30 @@ pub struct Friend {
     pub last_activity: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct Device {
+    pub device: EndpointId,
+    pub user: Option<EndpointId>,
+    pub name: String,
+    pub code: Option<String>,
+    pub issued_at: i64,
+    pub last_seen: i64,
+}
+
+fn device_from_row(r: &rusqlite::Row) -> rusqlite::Result<Device> {
+    let user: Option<Vec<u8>> = r.get(1)?;
+    Ok(Device {
+        device: id_from(r.get(0)?)?,
+        user: user.map(id_from).transpose()?,
+        name: r.get(2)?,
+        code: r.get(3)?,
+        issued_at: r.get(4)?,
+        last_seen: r.get(5)?,
+    })
+}
+
+const DEVICE_COLS: &str = "device, user, name, code, issued_at, last_seen";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MsgStatus {
     /// Ainda não confirmada pelo outro lado.
@@ -103,6 +127,21 @@ CREATE TABLE IF NOT EXISTS messages (
     seq INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_peer_ts ON messages (peer, ts, seq);
+CREATE TABLE IF NOT EXISTS devices (
+    device BLOB PRIMARY KEY,
+    user BLOB,
+    name TEXT NOT NULL DEFAULT '',
+    code TEXT,
+    issued_at INTEGER NOT NULL DEFAULT 0,
+    last_seen INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS devices_user ON devices (user);
+CREATE TABLE IF NOT EXISTS delivery (
+    msg BLOB NOT NULL,
+    device BLOB NOT NULL,
+    delivered INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (msg, device)
+);
 ";
 
 fn id_from(b: Vec<u8>) -> rusqlite::Result<EndpointId> {
@@ -150,6 +189,16 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path).with_context(|| format!("abrindo {}", path.display()))?;
         db.execute_batch(SCHEMA)?;
+        // colunas novas em bancos antigos
+        let _ = db.execute("ALTER TABLE friends ADD COLUMN not_before INTEGER NOT NULL DEFAULT 0", []);
+        // amizades da fase 1 (chave = aparelho): vira um aparelho sem conta
+        // conhecida; a conta é descoberta no próximo Hello e migrada.
+        db.execute(
+            "INSERT OR IGNORE INTO devices (device, user, code)
+             SELECT id, NULL, code FROM friends
+             WHERE NOT EXISTS (SELECT 1 FROM devices d WHERE d.user = friends.id)",
+            [],
+        )?;
         Ok(Store { db: Mutex::new(db) })
     }
 
@@ -225,6 +274,178 @@ impl Store {
     pub fn set_friend_code(&self, id: &EndpointId, code: &str) -> Result<()> {
         let db = self.db.lock().unwrap();
         db.execute("UPDATE friends SET code = ?2 WHERE id = ?1", params![id.as_bytes().as_slice(), code])?;
+        Ok(())
+    }
+
+    // ---------- aparelhos ----------
+
+    pub fn device(&self, device: &EndpointId) -> Result<Option<Device>> {
+        let db = self.db.lock().unwrap();
+        Ok(db
+            .query_row(
+                &format!("SELECT {DEVICE_COLS} FROM devices WHERE device = ?1"),
+                [device.as_bytes().as_slice()],
+                device_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn devices_of(&self, user: &EndpointId) -> Result<Vec<Device>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare(&format!(
+            "SELECT {DEVICE_COLS} FROM devices d WHERE user = ?1
+             AND issued_at >= (SELECT COALESCE(MAX(not_before), 0) FROM friends WHERE id = ?1)
+             ORDER BY last_seen DESC"
+        ))?;
+        let v = st.query_map([user.as_bytes().as_slice()], device_from_row)?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    /// Aparelhos de amizades antigas cuja conta ainda não conhecemos.
+    pub fn unresolved_devices(&self) -> Result<Vec<Device>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare(&format!("SELECT {DEVICE_COLS} FROM devices WHERE user IS NULL"))?;
+        let v = st.query_map([], device_from_row)?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    /// Registra/atualiza um aparelho. Campos `None` mantêm o valor antigo.
+    pub fn upsert_device(
+        &self,
+        device: &EndpointId,
+        user: Option<&EndpointId>,
+        name: Option<&str>,
+        code: Option<&str>,
+        issued_at: Option<i64>,
+    ) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        let existed: bool = db
+            .query_row("SELECT 1 FROM devices WHERE device = ?1", [device.as_bytes().as_slice()], |_| Ok(()))
+            .optional()?
+            .is_some();
+        db.execute(
+            "INSERT INTO devices (device, user, name, code, issued_at, last_seen)
+             VALUES (?1, ?2, COALESCE(?3, ''), ?4, COALESCE(?5, 0), 0)
+             ON CONFLICT(device) DO UPDATE SET
+               user = COALESCE(excluded.user, devices.user),
+               name = COALESCE(?3, devices.name),
+               code = COALESCE(excluded.code, devices.code),
+               issued_at = COALESCE(?5, devices.issued_at)",
+            params![
+                device.as_bytes().as_slice(),
+                user.map(|u| u.as_bytes().to_vec()),
+                name,
+                code,
+                issued_at
+            ],
+        )?;
+        Ok(!existed)
+    }
+
+    pub fn touch_device(&self, device: &EndpointId) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "UPDATE devices SET last_seen = ?2 WHERE device = ?1",
+            params![device.as_bytes().as_slice(), now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_unresolved_device(&self, device: &EndpointId) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute("DELETE FROM devices WHERE device = ?1 AND user IS NULL", [device.as_bytes().as_slice()])?;
+        Ok(())
+    }
+
+    /// Amizade antiga (chave = aparelho) passa a ser da conta `user`.
+    pub fn migrate_peer(&self, device: &EndpointId, user: &EndpointId) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let (d, u) = (device.as_bytes().as_slice(), user.as_bytes().as_slice());
+        let has_user: bool =
+            tx.query_row("SELECT 1 FROM friends WHERE id = ?1", [u], |_| Ok(())).optional()?.is_some();
+        if has_user {
+            tx.execute("DELETE FROM friends WHERE id = ?1", [d])?;
+        } else {
+            tx.execute("UPDATE friends SET id = ?2 WHERE id = ?1", params![d, u])?;
+        }
+        tx.execute("UPDATE messages SET peer = ?2 WHERE peer = ?1", params![d, u])?;
+        tx.execute("UPDATE devices SET user = ?2 WHERE device = ?1", params![d, u])?;
+        // mensagens que estavam na fila para esse aparelho continuam na fila
+        tx.execute(
+            "INSERT OR IGNORE INTO delivery (msg, device, delivered)
+             SELECT id, ?1, 0 FROM messages WHERE peer = ?2 AND outgoing = 1 AND status < 2",
+            params![d, u],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Guarda a revogação mais recente da conta.
+    pub fn set_not_before(&self, user: &EndpointId, not_before: i64) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "UPDATE friends SET not_before = MAX(not_before, ?2) WHERE id = ?1",
+            params![user.as_bytes().as_slice(), not_before],
+        )?;
+        Ok(())
+    }
+
+    pub fn not_before(&self, user: &EndpointId) -> Result<i64> {
+        let db = self.db.lock().unwrap();
+        Ok(db
+            .query_row("SELECT not_before FROM friends WHERE id = ?1", [user.as_bytes().as_slice()], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    // ---------- entrega por aparelho ----------
+
+    pub fn add_delivery(&self, msg: &MsgId, devices: &[EndpointId]) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        for d in devices {
+            db.execute(
+                "INSERT OR REPLACE INTO delivery (msg, device, delivered) VALUES (?1, ?2, 0)",
+                params![msg.as_slice(), d.as_bytes().as_slice()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// O que ainda falta entregar a este aparelho.
+    pub fn pending_for_device(&self, device: &EndpointId) -> Result<Vec<Message>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare(&format!(
+            "SELECT {} FROM messages m JOIN delivery d ON d.msg = m.id
+             WHERE d.device = ?1 AND d.delivered = 0 ORDER BY m.ts, m.seq",
+            MSG_COLS.split(", ").map(|c| format!("m.{c}")).collect::<Vec<_>>().join(", ")
+        ))?;
+        let v = st.query_map([device.as_bytes().as_slice()], msg_from_row)?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    pub fn mark_delivered(&self, msg: &MsgId, device: &EndpointId) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO delivery (msg, device, delivered) VALUES (?1, ?2, 1)",
+            params![msg.as_slice(), device.as_bytes().as_slice()],
+        )?;
+        db.execute("UPDATE messages SET status = 2 WHERE id = ?1", [msg.as_slice()])?;
+        Ok(())
+    }
+
+    pub fn count_messages(&self, peer: &EndpointId) -> Result<u64> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row("SELECT COUNT(*) FROM messages WHERE peer = ?1", [peer.as_bytes().as_slice()], |r| {
+            r.get::<_, i64>(0)
+        })? as u64)
+    }
+
+    /// Cópia consistente do banco (para backup).
+    pub fn snapshot(&self, dest: &Path) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let _ = std::fs::remove_file(dest);
+        db.execute("VACUUM INTO ?1", [dest.to_string_lossy()])?;
         Ok(())
     }
 
@@ -333,6 +554,7 @@ impl Store {
     /// pendente para o pedido de apagar ser entregue.
     pub fn mark_deleted(&self, id: &MsgId) -> Result<()> {
         let db = self.db.lock().unwrap();
+        db.execute("UPDATE delivery SET delivered = 0 WHERE msg = ?1", [id.as_slice()])?;
         db.execute(
             "UPDATE messages SET deleted = 1, body = '', file = NULL,
                status = CASE WHEN outgoing = 1 THEN 0 ELSE status END

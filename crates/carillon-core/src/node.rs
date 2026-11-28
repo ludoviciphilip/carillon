@@ -1,4 +1,9 @@
 //! O nó Carillon: identidade, conexões com amigos, mensagens e arquivos.
+//!
+//! Contas x aparelhos: amigos, mensagens e presença são por **conta**
+//! (`UserId`, chave pública da mestra). Conexões são por **aparelho**
+//! (`DeviceId`, a chave do iroh). Cada Hello traz o certificado que liga os
+//! dois, assinado pela mestra.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -7,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr,
     endpoint::{Connection, RecvStream, SendStream, presets},
@@ -19,9 +24,11 @@ use tokio::{
 use tracing::{debug, info};
 
 use crate::{
+    backup,
     code::Invite,
+    identity::{self, Account, DeviceCert, DeviceId, Revocation, UserId},
     proto::{
-        self, ALPN, FileMeta, FileRequest, MsgId, PROTO_VERSION, STREAM_CONTROL, STREAM_FILE, Wire,
+        self, ALPN, FileMeta, FileRequest, HistItem, MsgId, PROTO_VERSION, STREAM_CONTROL, STREAM_FILE, Wire,
         read_frame, write_frame,
     },
     store::{Friend, FriendState, Message, MsgStatus, Store, now_ms},
@@ -29,6 +36,8 @@ use crate::{
 
 /// Imagens até este tamanho são baixadas sozinhas para aparecer no chat.
 pub const AUTO_DOWNLOAD_IMAGE: u64 = 12 * 1024 * 1024;
+/// Quantas mensagens um aparelho novo recebe de histórico.
+pub const HISTORY_LIMIT: u32 = 2000;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -59,12 +68,19 @@ pub enum Event {
     /// Conectado (ou não) a um relay.
     Network { relay: bool },
     FriendsChanged,
-    Presence { peer: EndpointId, online: bool },
+    /// `peer` é sempre a conta (não o aparelho).
+    Presence { peer: UserId, online: bool },
     /// Mensagem nova ou alterada (status, apagada, arquivo baixado).
-    Message { peer: EndpointId, id: MsgId, new: bool },
-    Typing { peer: EndpointId },
+    Message { peer: UserId, id: MsgId, new: bool },
+    /// Histórico recuperado de um amigo.
+    History { peer: UserId, count: usize },
+    Typing { peer: UserId },
     FileProgress { id: MsgId, done: u64, total: u64 },
     FileSaved { id: MsgId, path: PathBuf },
+    /// Conta criada/restaurada ou certificado renovado.
+    Account,
+    /// Algo suspeito (cópia do aparelho, aparelho revogado...).
+    Security(String),
     Notice(String),
 }
 
@@ -74,6 +90,10 @@ struct Session {
     tx: mpsc::UnboundedSender<Wire>,
     initiator: EndpointId,
     since: Instant,
+    user: UserId,
+    device: DeviceId,
+    nonce: u64,
+    issued_at: i64,
 }
 
 impl Session {
@@ -87,13 +107,17 @@ struct Inner {
     store: Store,
     cfg: Config,
     no_relay: bool,
+    nonce: u64,
+    account: Mutex<Option<Account>>,
     me: Mutex<(String, Vec<u8>)>,
-    sessions: Mutex<HashMap<EndpointId, Session>>,
-    dialing: Mutex<HashSet<EndpointId>>,
-    backoff: Mutex<HashMap<EndpointId, (Instant, Duration)>>,
+    /// Por aparelho.
+    sessions: Mutex<HashMap<DeviceId, Session>>,
+    dialing: Mutex<HashSet<DeviceId>>,
+    backoff: Mutex<HashMap<DeviceId, (Instant, Duration)>>,
+    clones: Mutex<HashMap<DeviceId, Vec<Instant>>>,
     transfers: Mutex<HashSet<MsgId>>,
     closed: std::sync::atomic::AtomicBool,
-    typing_sent: Mutex<HashMap<EndpointId, Instant>>,
+    typing_sent: Mutex<HashMap<UserId, Instant>>,
     events: mpsc::UnboundedSender<Event>,
 }
 
@@ -134,9 +158,11 @@ fn default_nick() -> String {
 impl Node {
     pub async fn start(cfg: Config) -> Result<(Node, mpsc::UnboundedReceiver<Event>)> {
         std::fs::create_dir_all(&cfg.data_dir)?;
+        backup::apply_pending_import(&cfg.data_dir)?;
         std::fs::create_dir_all(cfg.data_dir.join("media"))?;
         let store = Store::open(&cfg.data_dir.join("carillon.db"))?;
         let key = load_or_create_key(&cfg.data_dir.join("identity.key"))?;
+        let account = Account::load(&cfg.data_dir.join("account.bin"), &key.public())?;
         let no_relay = cfg
             .no_relay
             .unwrap_or_else(|| store.kv_get("no_relay").ok().flatten().is_some_and(|v| v == [1]));
@@ -149,20 +175,22 @@ impl Node {
             .map(u16::from_be_bytes);
         let mut candidates: Vec<u16> = saved_port.into_iter().collect();
         candidates.extend((0..4).map(|_| rand::random_range(30000..60000)));
-        let mut bound = None;
-        for port in candidates {
-            let builder = if no_relay {
+        let builder = |no_relay: bool| {
+            if no_relay {
                 Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
             } else {
                 Endpoint::builder(presets::N0)
-            };
-            let builder = builder
+            }
+        };
+        let mut bound = None;
+        for port in candidates {
+            let b = builder(no_relay)
                 .secret_key(key.clone())
                 .alpns(vec![ALPN.to_vec()])
                 .clear_ip_transports()
                 .bind_addr(std::net::SocketAddr::from(([0, 0, 0, 0], port)))?
                 .bind_addr(std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)))?;
-            match builder.bind().await {
+            match b.bind().await {
                 Ok(ep) => {
                     store.kv_set("port", &port.to_be_bytes())?;
                     bound = Some(ep);
@@ -173,14 +201,7 @@ impl Node {
         }
         let ep = match bound {
             Some(ep) => ep,
-            None => {
-                let builder = if no_relay {
-                    Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
-                } else {
-                    Endpoint::builder(presets::N0)
-                };
-                builder.secret_key(key).alpns(vec![ALPN.to_vec()]).bind().await?
-            }
+            None => builder(no_relay).secret_key(key).alpns(vec![ALPN.to_vec()]).bind().await?,
         };
 
         let nick = store
@@ -195,19 +216,21 @@ impl Node {
                 store,
                 cfg,
                 no_relay,
+                nonce: rand::random(),
+                account: Mutex::new(account),
                 me: Mutex::new((nick, avatar)),
                 sessions: Default::default(),
                 dialing: Default::default(),
                 backoff: Default::default(),
+                clones: Default::default(),
                 transfers: Default::default(),
                 closed: Default::default(),
                 typing_sent: Default::default(),
                 events: tx,
             }),
         };
-        info!(id = %node.id(), no_relay, "nó iniciado");
+        info!(device = %node.id(), user = ?node.user_id().map(|u| u.fmt_short().to_string()), no_relay, "nó iniciado");
 
-        // relay
         if !no_relay {
             let n = node.clone();
             tokio::spawn(async move {
@@ -217,12 +240,10 @@ impl Node {
         } else {
             node.emit(Event::Network { relay: false });
         }
-        // conexões de entrada
         {
             let n = node.clone();
             tokio::spawn(async move { n.accept_loop().await });
         }
-        // reconexão com amigos
         {
             let n = node.clone();
             tokio::spawn(async move { n.reconnect_loop().await });
@@ -240,11 +261,79 @@ impl Node {
         let _ = self.inner.events.send(e);
     }
 
-    // ---------- consultas (síncronas, rápidas) ----------
+    // ---------- identidade ----------
 
-    pub fn id(&self) -> EndpointId {
+    /// ID deste aparelho (chave do iroh).
+    pub fn id(&self) -> DeviceId {
         self.inner.ep.id()
     }
+
+    /// ID da conta (não muda nunca, nem trocando de PC).
+    pub fn user_id(&self) -> Option<UserId> {
+        self.inner.account.lock().unwrap().as_ref().map(|a| a.user())
+    }
+
+    pub fn has_account(&self) -> bool {
+        self.inner.account.lock().unwrap().is_some()
+    }
+
+    /// (nome, emitido em) do certificado deste aparelho.
+    pub fn device_info(&self) -> Option<(String, i64)> {
+        self.inner.account.lock().unwrap().as_ref().map(|a| (a.cert.name.clone(), a.cert.issued_at))
+    }
+
+    /// Cria a conta (frase nova) ou entra numa existente (frase anotada).
+    /// `revoke_others`: invalida todos os aparelhos anteriores da conta.
+    pub fn create_account(&self, phrase: &str, revoke_others: bool) -> Result<()> {
+        let master = identity::master_from_phrase(phrase)?;
+        let user = master.public();
+        let mut acc = self.inner.account.lock().unwrap();
+        if let Some(a) = acc.as_ref() {
+            ensure!(a.user() == user, "esta frase é de outra conta");
+        }
+        let now = now_ms();
+        let cert = DeviceCert::issue(&master, &self.id(), &identity::device_name(), now);
+        let revocation = if revoke_others {
+            Some(Revocation::issue(&master, now))
+        } else {
+            acc.as_ref().and_then(|a| a.revocation.clone())
+        };
+        let account = Account { cert: cert.clone(), revocation: revocation.clone() };
+        account.save(&self.inner.cfg.data_dir.join("account.bin"))?;
+        *acc = Some(account);
+        drop(acc);
+        drop(master);
+        // quem já está conectado recebe o certificado novo
+        self.broadcast_all(Wire::Identity { cert, revocation });
+        self.emit(Event::Account);
+        self.emit(Event::FriendsChanged);
+        info!(user = %user.fmt_short(), revoke_others, "conta ativa neste aparelho");
+        Ok(())
+    }
+
+    /// A frase é desta conta?
+    pub fn check_phrase(&self, phrase: &str) -> Result<()> {
+        let master = identity::master_from_phrase(phrase)?;
+        ensure!(Some(master.public()) == self.user_id(), "esta frase é de outra conta");
+        Ok(())
+    }
+
+    /// Expulsa todos os outros aparelhos da conta (perdidos, roubados, clonados).
+    /// Os seus de verdade voltam digitando a frase neles.
+    pub fn revoke_other_devices(&self, phrase: &str) -> Result<()> {
+        self.check_phrase(phrase)?;
+        self.create_account(phrase, true)
+    }
+
+    pub async fn export_backup(&self, dest: &Path, password: &str) -> Result<()> {
+        let tmp = self.inner.cfg.data_dir.join("backup-snapshot.db");
+        self.inner.store.snapshot(&tmp)?;
+        let res = backup::export(&self.inner.cfg.data_dir, &tmp, dest, password).await;
+        let _ = std::fs::remove_file(&tmp);
+        res
+    }
+
+    // ---------- consultas (síncronas, rápidas) ----------
 
     pub fn no_relay(&self) -> bool {
         self.inner.no_relay
@@ -262,9 +351,9 @@ impl Node {
         self.inner.me.lock().unwrap().clone()
     }
 
-    /// Código de amizade atual (muda se os endereços mudarem; o ID não muda).
+    /// Código de amizade atual (muda se os endereços mudarem; a conta não muda).
     pub fn my_code(&self) -> String {
-        let mut addr = self.inner.ep.addr();
+        let addr = self.inner.ep.addr();
         // Endereços de link-local e loopback não servem para ninguém.
         let keep: Vec<TransportAddr> = addr
             .addrs
@@ -275,19 +364,34 @@ impl Node {
             })
             .cloned()
             .collect();
-        addr = EndpointAddr::from_parts(addr.id, keep);
-        Invite { addr, nick: self.me().0 }.encode()
+        let addr = EndpointAddr::from_parts(addr.id, keep);
+        Invite { addr, user: self.user_id(), nick: self.me().0 }.encode()
     }
 
     pub fn friends(&self) -> Vec<Friend> {
         self.inner.store.friends().unwrap_or_default()
     }
 
-    pub fn friend(&self, id: &EndpointId) -> Option<Friend> {
+    pub fn friend(&self, id: &UserId) -> Option<Friend> {
         self.inner.store.friend(id).ok().flatten()
     }
 
-    pub fn messages(&self, peer: &EndpointId, limit: usize) -> Vec<Message> {
+    /// Aparelhos conhecidos de um amigo: (nome, online).
+    pub fn friend_devices(&self, user: &UserId) -> Vec<(String, bool)> {
+        let sessions = self.inner.sessions.lock().unwrap();
+        self.inner
+            .store
+            .devices_of(user)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| {
+                let online = sessions.get(&d.device).is_some_and(|s| s.alive());
+                (if d.name.is_empty() { "aparelho".into() } else { d.name }, online)
+            })
+            .collect()
+    }
+
+    pub fn messages(&self, peer: &UserId, limit: usize) -> Vec<Message> {
         self.inner.store.messages(peer, limit).unwrap_or_default()
     }
 
@@ -295,13 +399,13 @@ impl Node {
         self.inner.store.message(id).ok().flatten()
     }
 
-    pub fn is_online(&self, peer: &EndpointId) -> bool {
-        self.inner.sessions.lock().unwrap().get(peer).is_some_and(|s| s.alive())
+    pub fn is_online(&self, user: &UserId) -> bool {
+        !self.sessions_of(user).is_empty()
     }
 
-    /// Caminho atual com o amigo: (direto?, RTT).
-    pub fn path_info(&self, peer: &EndpointId) -> Option<(bool, Duration)> {
-        let s = self.inner.sessions.lock().unwrap().get(peer)?.clone();
+    /// Caminho atual com o amigo (aparelho mais recente): (direto?, RTT).
+    pub fn path_info(&self, user: &UserId) -> Option<(bool, Duration)> {
+        let s = self.sessions_of(user).into_iter().max_by_key(|s| s.since)?;
         let paths = s.conn.paths();
         let p = paths.iter().find(|p| p.is_selected())?;
         Some((p.is_ip(), p.rtt()))
@@ -330,7 +434,7 @@ impl Node {
             }
             me.1.clone()
         };
-        self.broadcast(Wire::Profile { nick, avatar });
+        self.broadcast_all(Wire::Profile { nick, avatar });
         Ok(())
     }
 
@@ -347,53 +451,75 @@ impl Node {
         self.inner.store.kv_set("no_relay", &[v as u8])
     }
 
+    /// Devolve a frase para mostrar na tela.
     pub fn add_friend(&self, code: &str) -> Result<String> {
+        ensure!(self.has_account(), "crie sua conta antes de adicionar amigos");
         let inv = Invite::decode(code)?;
-        let id = inv.addr.id;
-        if id == self.id() {
+        let device = inv.addr.id;
+        if device == self.id() {
             bail!("esse é o seu próprio código");
         }
-        if let Some(f) = self.friend(&id) {
-            match f.state {
+        let Some(user) = inv.user else {
+            bail!("esse código é de uma versão antiga do Carillon: peça para atualizar e mandar o código de novo");
+        };
+        if Some(user) == self.user_id() {
+            bail!("esse código é de outro aparelho seu (sincronizar aparelhos chega numa próxima versão)");
+        }
+        let st = &self.inner.store;
+        let code = code.trim();
+        if let Some(f) = self.friend(&user) {
+            let new_device = st.upsert_device(&device, Some(&user), None, Some(code), None)?;
+            self.dial_device_soon(device);
+            return match f.state {
+                FriendState::Friend if new_device => {
+                    Ok(format!("{} já é seu amigo; esse aparelho novo dele foi adicionado.", f.nick))
+                }
                 FriendState::Friend => bail!("{} já é seu amigo", f.nick),
-                FriendState::Outgoing => {
-                    self.dial_soon(id);
-                    bail!("o pedido para {} já foi enviado", f.nick)
-                }
+                FriendState::Outgoing => bail!("o pedido para {} já foi enviado", f.nick),
                 FriendState::Incoming => {
-                    self.accept_friend(&id)?;
-                    return Ok(f.nick);
+                    self.accept_friend(&user)?;
+                    Ok(format!("Agora você e {} são amigos.", f.nick))
                 }
-            }
+            };
         }
-        self.inner.store.upsert_friend(&id, &inv.nick, FriendState::Outgoing, Some(code.trim()))?;
+        st.upsert_friend(&user, &inv.nick, FriendState::Outgoing, Some(code))?;
+        st.upsert_device(&device, Some(&user), None, Some(code), None)?;
         self.emit(Event::FriendsChanged);
-        if let Some(s) = self.session(&id) {
-            let _ = s.tx.send(Wire::FriendRequest);
-        } else {
-            self.dial_soon(id);
+        let sessions = self.sessions_of(&user);
+        if sessions.is_empty() {
+            self.dial_device_soon(device);
         }
-        Ok(inv.nick)
+        for s in sessions {
+            let _ = s.tx.send(Wire::FriendRequest);
+        }
+        Ok(format!(
+            "Pedido enviado para {nick}. Assim que {nick} aceitar, vocês podem conversar.",
+            nick = inv.nick
+        ))
     }
 
-    pub fn accept_friend(&self, id: &EndpointId) -> Result<()> {
+    pub fn accept_friend(&self, id: &UserId) -> Result<()> {
         self.inner.store.set_friend_state(id, FriendState::Friend)?;
         self.emit(Event::FriendsChanged);
-        if let Some(s) = self.session(id) {
+        let sessions = self.sessions_of(id);
+        if sessions.is_empty() {
+            self.dial_user(id);
+        }
+        for s in &sessions {
             let _ = s.tx.send(Wire::FriendAccept);
-            self.flush(id, &s);
+            self.flush(s);
+        }
+        if !sessions.is_empty() {
             self.emit(Event::Presence { peer: *id, online: true });
-        } else {
-            self.dial_soon(*id);
         }
         Ok(())
     }
 
     /// Recusa pedido ou desfaz amizade. O histórico de mensagens fica.
-    pub fn remove_friend(&self, id: &EndpointId) -> Result<()> {
+    pub fn remove_friend(&self, id: &UserId) -> Result<()> {
         self.inner.store.remove_friend(id)?;
         self.emit(Event::FriendsChanged);
-        if let Some(s) = self.session(id) {
+        for s in self.sessions_of(id) {
             let _ = s.tx.send(Wire::FriendRemove);
             let conn = s.conn.clone();
             tokio::spawn(async move {
@@ -404,14 +530,14 @@ impl Node {
         Ok(())
     }
 
-    pub fn mark_read(&self, peer: &EndpointId) {
+    pub fn mark_read(&self, peer: &UserId) {
         if self.friend(peer).is_some_and(|f| f.unread > 0) {
             let _ = self.inner.store.clear_unread(peer);
             self.emit(Event::FriendsChanged);
         }
     }
 
-    pub fn send_text(&self, peer: &EndpointId, body: &str) -> Result<MsgId> {
+    pub fn send_text(&self, peer: &UserId, body: &str) -> Result<MsgId> {
         let body = body.trim();
         if body.is_empty() {
             bail!("mensagem vazia");
@@ -420,7 +546,7 @@ impl Node {
     }
 
     /// Calcula o hash (pode demorar em arquivos grandes) e envia a oferta.
-    pub async fn send_file(&self, peer: &EndpointId, path: PathBuf, caption: &str) -> Result<MsgId> {
+    pub async fn send_file(&self, peer: &UserId, path: PathBuf, caption: &str) -> Result<MsgId> {
         let meta = tokio::task::spawn_blocking({
             let path = path.clone();
             move || -> Result<FileMeta> {
@@ -435,21 +561,10 @@ impl Node {
             }
         })
         .await??;
-        self.send(
-            peer,
-            caption.trim().to_string(),
-            Some(meta),
-            Some(path.to_string_lossy().into_owned()),
-        )
+        self.send(peer, caption.trim().to_string(), Some(meta), Some(path.to_string_lossy().into_owned()))
     }
 
-    fn send(
-        &self,
-        peer: &EndpointId,
-        body: String,
-        file: Option<FileMeta>,
-        file_path: Option<String>,
-    ) -> Result<MsgId> {
+    fn send(&self, peer: &UserId, body: String, file: Option<FileMeta>, file_path: Option<String>) -> Result<MsgId> {
         let f = self.friend(peer).ok_or_else(|| anyhow!("contato desconhecido"))?;
         if f.state != FriendState::Friend {
             bail!("vocês ainda não são amigos");
@@ -465,13 +580,18 @@ impl Node {
             status: MsgStatus::Pending,
             deleted: false,
         };
-        self.inner.store.insert_message(&m)?;
+        let st = &self.inner.store;
+        st.insert_message(&m)?;
+        let devices: Vec<DeviceId> = st.devices_of(peer)?.into_iter().map(|d| d.device).collect();
+        st.add_delivery(&m.id, &devices)?;
         self.emit(Event::Message { peer: *peer, id: m.id, new: true });
         self.emit(Event::FriendsChanged);
-        if let Some(s) = self.session(peer) {
+        let sessions = self.sessions_of(peer);
+        if sessions.is_empty() {
+            self.dial_user(peer);
+        }
+        for s in sessions {
             let _ = s.tx.send(Wire::Dm { id: m.id, ts: m.ts, body: m.body.clone(), file: m.file.clone() });
-        } else {
-            self.dial_soon(*peer);
         }
         Ok(m.id)
     }
@@ -484,20 +604,20 @@ impl Node {
         }
         self.inner.store.mark_deleted(id)?;
         self.emit(Event::Message { peer: m.peer, id: *id, new: false });
-        if let Some(s) = self.session(&m.peer) {
+        for s in self.sessions_of(&m.peer) {
             let _ = s.tx.send(Wire::Delete { id: *id });
         }
         Ok(())
     }
 
-    pub fn typing(&self, peer: &EndpointId) {
+    pub fn typing(&self, peer: &UserId) {
         let mut t = self.inner.typing_sent.lock().unwrap();
         if t.get(peer).is_some_and(|i| i.elapsed() < Duration::from_secs(3)) {
             return;
         }
         t.insert(*peer, Instant::now());
         drop(t);
-        if let Some(s) = self.session(peer) {
+        for s in self.sessions_of(peer) {
             let _ = s.tx.send(Wire::Typing);
         }
     }
@@ -532,45 +652,62 @@ impl Node {
 
     // ---------- rede ----------
 
-    fn session(&self, peer: &EndpointId) -> Option<Session> {
-        self.inner.sessions.lock().unwrap().get(peer).filter(|s| s.alive()).cloned()
+    fn sessions_of(&self, user: &UserId) -> Vec<Session> {
+        self.inner
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.user == *user && s.alive())
+            .cloned()
+            .collect()
     }
 
-    fn broadcast(&self, w: Wire) {
+    fn broadcast_all(&self, w: Wire) {
         for s in self.inner.sessions.lock().unwrap().values() {
             let _ = s.tx.send(w.clone());
         }
     }
 
-    fn dial_soon(&self, peer: EndpointId) {
-        self.inner.backoff.lock().unwrap().remove(&peer);
-        let n = self.clone();
-        tokio::spawn(async move { n.dial(peer).await });
+    fn dial_user(&self, user: &UserId) {
+        for d in self.inner.store.devices_of(user).unwrap_or_default() {
+            self.dial_device_soon(d.device);
+        }
     }
 
-    async fn dial(&self, peer: EndpointId) {
-        if self.session(&peer).is_some() || !self.inner.dialing.lock().unwrap().insert(peer) {
+    fn dial_device_soon(&self, device: DeviceId) {
+        self.inner.backoff.lock().unwrap().remove(&device);
+        let n = self.clone();
+        tokio::spawn(async move { n.dial(device).await });
+    }
+
+    async fn dial(&self, device: DeviceId) {
+        if !self.has_account() {
             return;
         }
-        let res = self.dial_inner(peer).await;
-        self.inner.dialing.lock().unwrap().remove(&peer);
+        let live = self.inner.sessions.lock().unwrap().get(&device).is_some_and(|s| s.alive());
+        if live || !self.inner.dialing.lock().unwrap().insert(device) {
+            return;
+        }
+        let res = self.dial_inner(device).await;
+        self.inner.dialing.lock().unwrap().remove(&device);
         let mut b = self.inner.backoff.lock().unwrap();
         match res {
             Ok(()) => {
-                b.remove(&peer);
+                b.remove(&device);
             }
             Err(e) => {
-                debug!(peer = %peer.fmt_short(), "falha ao conectar: {e:#}");
-                let d = b.get(&peer).map(|(_, d)| (*d * 2).min(Duration::from_secs(45)));
+                debug!(device = %device.fmt_short(), "falha ao conectar: {e:#}");
+                let d = b.get(&device).map(|(_, d)| (*d * 2).min(Duration::from_secs(45)));
                 let d = d.unwrap_or(Duration::from_secs(10));
-                b.insert(peer, (Instant::now() + d, d));
+                b.insert(device, (Instant::now() + d, d));
             }
         }
     }
 
-    async fn dial_inner(&self, peer: EndpointId) -> Result<()> {
-        let mut addr = EndpointAddr::new(peer);
-        if let Some(code) = self.friend(&peer).and_then(|f| f.code)
+    async fn dial_inner(&self, device: DeviceId) -> Result<()> {
+        let mut addr = EndpointAddr::new(device);
+        if let Some(code) = self.inner.store.device(&device)?.and_then(|d| d.code)
             && let Ok(inv) = Invite::decode(&code)
         {
             addr = addr.with_addrs(inv.addr.addrs.iter().cloned());
@@ -584,7 +721,7 @@ impl Node {
         let n = self.clone();
         tokio::spawn(async move {
             if let Err(e) = n.run_session(conn, send, recv, me).await {
-                debug!(peer = %peer.fmt_short(), "sessão terminou: {e:#}");
+                debug!(device = %device.fmt_short(), "sessão terminou: {e:#}");
             }
         });
         Ok(())
@@ -597,21 +734,36 @@ impl Node {
             if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
+            if !self.has_account() {
+                continue;
+            }
             let now = Instant::now();
+            let st = &self.inner.store;
+            let mut targets: Vec<DeviceId> =
+                st.unresolved_devices().unwrap_or_default().into_iter().map(|d| d.device).collect();
             for f in self.friends() {
-                if f.state == FriendState::Incoming || self.session(&f.id).is_some() {
+                if f.state == FriendState::Incoming {
                     continue;
                 }
-                let due = self
-                    .inner
-                    .backoff
-                    .lock()
-                    .unwrap()
-                    .get(&f.id)
-                    .is_none_or(|(t, _)| *t <= now);
+                targets.extend(st.devices_of(&f.id).unwrap_or_default().into_iter().map(|d| d.device));
+            }
+            let live: HashSet<DeviceId> = self
+                .inner
+                .sessions
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|s| s.alive())
+                .map(|s| s.device)
+                .collect();
+            for d in targets {
+                if live.contains(&d) {
+                    continue;
+                }
+                let due = self.inner.backoff.lock().unwrap().get(&d).is_none_or(|(t, _)| *t <= now);
                 if due {
                     let n = self.clone();
-                    tokio::spawn(async move { n.dial(f.id).await });
+                    tokio::spawn(async move { n.dial(d).await });
                 }
             }
         }
@@ -628,6 +780,10 @@ impl Node {
                         return;
                     }
                 };
+                if !n.has_account() {
+                    conn.close(3u32.into(), b"sem conta");
+                    return;
+                }
                 let peer = conn.remote_id();
                 let first = tokio::time::timeout(Duration::from_secs(15), conn.accept_bi()).await;
                 let Ok(Ok((send, mut recv))) = first else {
@@ -637,7 +793,7 @@ impl Node {
                 match recv.read_u8().await {
                     Ok(STREAM_CONTROL) => {
                         if let Err(e) = n.run_session(conn, send, recv, peer).await {
-                            debug!(peer = %peer.fmt_short(), "sessão terminou: {e:#}");
+                            debug!(device = %peer.fmt_short(), "sessão terminou: {e:#}");
                         }
                     }
                     _ => conn.close(1u32.into(), b"protocolo"),
@@ -650,22 +806,45 @@ impl Node {
     /// iniciada pelo menor ID (a regra é igual dos dois lados). Se a antiga já
     /// tem alguns segundos, o outro lado só discou porque a perdeu (queda,
     /// app fechado à força): a nova vence.
-    fn register(&self, peer: EndpointId, sess: &Session) -> bool {
+    ///
+    /// Nonce diferente com a antiga ainda viva = outra *cópia* do mesmo
+    /// aparelho. Uma vez acontece (app reaberto); várias seguidas é clone.
+    fn register(&self, sess: &Session) -> bool {
+        let device = sess.device;
         let mut map = self.inner.sessions.lock().unwrap();
-        if let Some(old) = map.get(&peer)
+        if let Some(old) = map.get(&device)
             && old.alive()
+            && old.nonce != sess.nonce
+        {
+            let mut clones = self.inner.clones.lock().unwrap();
+            let v = clones.entry(device).or_default();
+            v.retain(|t| t.elapsed() < Duration::from_secs(120));
+            v.push(Instant::now());
+            if v.len() >= 3 {
+                v.clear();
+                let _ = old.tx.send(Wire::CloneWarning);
+                let _ = sess.tx.send(Wire::CloneWarning);
+                let nick = self.friend(&sess.user).map(|f| f.nick).unwrap_or_default();
+                self.emit(Event::Security(format!(
+                    "Duas cópias de um aparelho de {nick} estão online ao mesmo tempo. Pode ser uma conta clonada; avise {nick}."
+                )));
+            }
+        }
+        if let Some(old) = map.get(&device)
+            && old.alive()
+            && old.nonce == sess.nonce
             && old.since.elapsed() < Duration::from_secs(5)
         {
             let me = self.id();
-            let pref = if me.as_bytes() < peer.as_bytes() { me } else { peer };
+            let pref = if me.as_bytes() < device.as_bytes() { me } else { device };
             if old.initiator == pref && sess.initiator != pref {
                 return false;
             }
-            old.conn.close(2u32.into(), b"substituida");
-        } else if let Some(old) = map.get(&peer) {
+        }
+        if let Some(old) = map.get(&device) {
             old.conn.close(2u32.into(), b"substituida");
         }
-        map.insert(peer, sess.clone());
+        map.insert(device, sess.clone());
         true
     }
 
@@ -676,27 +855,100 @@ impl Node {
         mut recv: RecvStream,
         initiator: EndpointId,
     ) -> Result<()> {
-        let peer = conn.remote_id();
+        let device = conn.remote_id();
+        let account = self.inner.account.lock().unwrap().clone().context("sem conta")?;
+        let my_user = account.user();
         let (nick, avatar) = self.me();
-        let code = self.my_code();
-        write_frame(&mut send, &Wire::Hello { version: PROTO_VERSION, nick, avatar, code }).await?;
+        write_frame(
+            &mut send,
+            &Wire::Hello {
+                version: PROTO_VERSION,
+                nick,
+                avatar,
+                code: self.my_code(),
+                cert: account.cert.clone(),
+                revocation: account.revocation.clone(),
+                nonce: self.inner.nonce,
+            },
+        )
+        .await?;
         let hello = tokio::time::timeout(Duration::from_secs(15), read_frame::<Wire>(&mut recv))
             .await
             .map_err(|_| anyhow!("sem hello"))??;
-        let Some(Wire::Hello { nick: their_nick, avatar: their_avatar, code: their_code, .. }) = hello else {
+        let Some(Wire::Hello {
+            nick: their_nick,
+            avatar: their_avatar,
+            code: their_code,
+            cert,
+            revocation,
+            nonce,
+            ..
+        }) = hello
+        else {
             bail!("esperava hello");
         };
-        // Guarda os endereços atuais do amigo (para discar de volta no futuro).
+
+        // --- quem é: o certificado precisa ser deste aparelho e válido
+        let (user, cert_dev) = cert.verify()?;
+        ensure!(cert_dev == device, "certificado de outro aparelho");
+        if user == my_user {
+            conn.close(4u32.into(), b"mesma conta");
+            bail!("outro aparelho da mesma conta (ainda sem sincronização)");
+        }
+        let st = &self.inner.store;
+        if let Some(d) = st.device(&device)?
+            && let Some(u) = d.user
+            && u != user
+        {
+            conn.close(4u32.into(), b"conta trocada");
+            bail!("aparelho conhecido apareceu com outra conta");
+        }
+        // amizade antiga (fase 1, chave = aparelho) vira da conta
+        if device != user && st.friend(&device)?.is_some() {
+            st.migrate_peer(&device, &user)?;
+            info!(user = %user.fmt_short(), "amizade migrada para a conta");
+        }
+        if let Some(r) = &revocation
+            && r.verify().ok() == Some(user)
+        {
+            st.set_not_before(&user, r.not_before)?;
+        }
+        if cert.issued_at < st.not_before(&user)? {
+            conn.close(5u32.into(), b"aparelho revogado");
+            let nick = self.friend(&user).map(|f| f.nick).unwrap_or_default();
+            self.emit(Event::Security(format!(
+                "Um aparelho revogado de {nick} tentou se conectar e foi recusado."
+            )));
+            bail!("aparelho revogado");
+        }
+
         let their_code = Invite::decode(&their_code)
             .ok()
-            .filter(|inv| inv.addr.id == peer)
+            .filter(|inv| inv.addr.id == device)
             .map(|_| their_code);
         let their_nick: String = their_nick.chars().take(32).collect();
         let their_avatar = if their_avatar.len() <= 256 * 1024 { their_avatar } else { Vec::new() };
+        let state = self.friend(&user).map(|f| f.state);
+        if state.is_some() {
+            st.upsert_device(&device, Some(&user), Some(&cert.name), their_code.as_deref(), Some(cert.issued_at))?;
+            st.touch_device(&device)?;
+        } else {
+            // desconhecido: não guarda nada até ele mandar um pedido
+            st.remove_unresolved_device(&device)?;
+        }
 
         let (tx, mut rx) = mpsc::unbounded_channel::<Wire>();
-        let sess = Session { conn: conn.clone(), tx: tx.clone(), initiator, since: Instant::now() };
-        if !self.register(peer, &sess) {
+        let sess = Session {
+            conn: conn.clone(),
+            tx: tx.clone(),
+            initiator,
+            since: Instant::now(),
+            user,
+            device,
+            nonce,
+            issued_at: cert.issued_at,
+        };
+        if !self.register(&sess) {
             conn.close(2u32.into(), b"duplicada");
             return Ok(());
         }
@@ -710,21 +962,14 @@ impl Node {
             let _ = send.finish();
         });
 
-        // relação
-        let state = self.friend(&peer).map(|f| f.state);
         if state.is_some() {
-            let _ = self.inner.store.set_friend_profile(&peer, &their_nick, &their_avatar);
-            if let Some(c) = &their_code {
-                let _ = self.inner.store.set_friend_code(&peer, c);
-            }
+            let _ = st.set_friend_profile(&user, &their_nick, &their_avatar);
             self.emit(Event::FriendsChanged);
         }
         match state {
             Some(FriendState::Friend) => {
                 let _ = tx.send(Wire::FriendAccept);
-                self.flush(&peer, &sess);
-                let _ = self.inner.store.touch_seen(&peer);
-                self.emit(Event::Presence { peer, online: true });
+                self.on_friend_session(&sess);
             }
             Some(FriendState::Outgoing) => {
                 let _ = tx.send(Wire::FriendRequest);
@@ -741,7 +986,7 @@ impl Node {
                     if let Ok(STREAM_FILE) = recv.read_u8().await {
                         let n = n.clone();
                         tokio::spawn(async move {
-                            if let Err(e) = n.serve_file(peer, send, recv).await {
+                            if let Err(e) = n.serve_file(user, send, recv).await {
                                 debug!("envio de arquivo falhou: {e:#}");
                             }
                         });
@@ -751,10 +996,11 @@ impl Node {
         }
 
         // leitor
+        let ctx = PeerCtx { nick: their_nick, avatar: their_avatar, code: their_code };
         let res = async {
             loop {
                 // Desconhecido sem pedido de amizade: não fica pendurado.
-                let known = self.friend(&peer).is_some();
+                let known = self.friend(&user).is_some();
                 let frame = if known {
                     read_frame::<Wire>(&mut recv).await?
                 } else {
@@ -764,7 +1010,7 @@ impl Node {
                     }
                 };
                 let Some(w) = frame else { break };
-                self.handle(peer, &their_nick, &their_avatar, their_code.as_deref(), w, &sess);
+                self.handle(&ctx, w, &sess);
             }
             anyhow::Ok(())
         }
@@ -772,8 +1018,8 @@ impl Node {
 
         let removed = {
             let mut map = self.inner.sessions.lock().unwrap();
-            if map.get(&peer).is_some_and(|s| s.conn.stable_id() == conn.stable_id()) {
-                map.remove(&peer);
+            if map.get(&device).is_some_and(|s| s.conn.stable_id() == conn.stable_id()) {
+                map.remove(&device);
                 true
             } else {
                 false
@@ -781,20 +1027,35 @@ impl Node {
         };
         conn.close(0u32.into(), b"fim");
         if removed {
-            let _ = self.inner.store.touch_seen(&peer);
-            self.emit(Event::Presence { peer, online: false });
+            let _ = st.touch_seen(&user);
+            let _ = st.touch_device(&device);
+            if self.sessions_of(&user).is_empty() {
+                self.emit(Event::Presence { peer: user, online: false });
+            }
             // tenta de novo logo (pode ter sido só troca de rede)
             self.inner
                 .backoff
                 .lock()
                 .unwrap()
-                .insert(peer, (Instant::now() + Duration::from_secs(2), Duration::from_secs(5)));
+                .insert(device, (Instant::now() + Duration::from_secs(2), Duration::from_secs(5)));
         }
         res
     }
 
-    fn flush(&self, peer: &EndpointId, s: &Session) {
-        for m in self.inner.store.pending_for(peer).unwrap_or_default() {
+    /// Sessão com amigo confirmado: entrega pendências e, se este aparelho
+    /// ainda não tem conversa com ele, pede o histórico.
+    fn on_friend_session(&self, s: &Session) {
+        let st = &self.inner.store;
+        self.flush(s);
+        let _ = st.touch_seen(&s.user);
+        if st.count_messages(&s.user).unwrap_or(1) == 0 {
+            let _ = s.tx.send(Wire::HistoryRequest { limit: HISTORY_LIMIT });
+        }
+        self.emit(Event::Presence { peer: s.user, online: true });
+    }
+
+    fn flush(&self, s: &Session) {
+        for m in self.inner.store.pending_for_device(&s.device).unwrap_or_default() {
             let w = if m.deleted {
                 Wire::Delete { id: m.id }
             } else {
@@ -804,15 +1065,18 @@ impl Node {
         }
     }
 
-    fn handle(&self, peer: EndpointId, nick: &str, avatar: &[u8], code: Option<&str>, w: Wire, s: &Session) {
+    fn handle(&self, ctx: &PeerCtx, w: Wire, s: &Session) {
         let st = &self.inner.store;
+        let peer = s.user;
+        let nick = ctx.nick.as_str();
         let state = self.friend(&peer).map(|f| f.state);
         match w {
             Wire::Hello { .. } => {}
             Wire::FriendRequest => match state {
                 None => {
-                    let _ = st.upsert_friend(&peer, nick, FriendState::Incoming, code);
-                    let _ = st.set_friend_profile(&peer, nick, avatar);
+                    let _ = st.upsert_friend(&peer, nick, FriendState::Incoming, ctx.code.as_deref());
+                    let _ = st.set_friend_profile(&peer, nick, &ctx.avatar);
+                    let _ = st.upsert_device(&s.device, Some(&peer), None, ctx.code.as_deref(), Some(s.issued_at));
                     self.emit(Event::FriendsChanged);
                     self.emit(Event::Notice(format!("{nick} quer ser seu amigo")));
                 }
@@ -820,7 +1084,7 @@ impl Node {
                     // os dois se adicionaram
                     let _ = st.set_friend_state(&peer, FriendState::Friend);
                     let _ = s.tx.send(Wire::FriendAccept);
-                    self.became_friend(peer, nick, s);
+                    self.became_friend(nick, s);
                 }
                 Some(FriendState::Friend) => {
                     let _ = s.tx.send(Wire::FriendAccept);
@@ -830,7 +1094,7 @@ impl Node {
             Wire::FriendAccept => match state {
                 Some(FriendState::Outgoing) => {
                     let _ = st.set_friend_state(&peer, FriendState::Friend);
-                    self.became_friend(peer, nick, s);
+                    self.became_friend(nick, s);
                 }
                 None => {
                     let _ = s.tx.send(Wire::FriendRemove);
@@ -852,6 +1116,35 @@ impl Node {
                     self.emit(Event::FriendsChanged);
                 }
             }
+            Wire::Identity { cert, revocation } => {
+                if let Ok((u, d)) = cert.verify()
+                    && u == peer
+                    && d == s.device
+                {
+                    let _ = st.upsert_device(&d, Some(&u), Some(&cert.name), None, Some(cert.issued_at));
+                    if let Some(sess) = self.inner.sessions.lock().unwrap().get_mut(&d) {
+                        sess.issued_at = cert.issued_at;
+                    }
+                }
+                if let Some(r) = revocation
+                    && r.verify().ok() == Some(peer)
+                {
+                    let _ = st.set_not_before(&peer, r.not_before);
+                    // derruba aparelhos dele que ficaram para trás
+                    let stale: Vec<Session> = self
+                        .inner
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .filter(|o| o.user == peer && o.issued_at < r.not_before)
+                        .cloned()
+                        .collect();
+                    for o in stale {
+                        o.conn.close(5u32.into(), b"aparelho revogado");
+                    }
+                }
+            }
             Wire::Dm { id, ts, body, file } => {
                 if state != Some(FriendState::Friend) {
                     return;
@@ -871,17 +1164,8 @@ impl Node {
                     let _ = st.add_unread(&peer);
                     self.emit(Event::Message { peer, id, new: true });
                     self.emit(Event::FriendsChanged);
-                    if let Some(f) = file
-                        && is_image(&f.name)
-                        && f.size <= AUTO_DOWNLOAD_IMAGE
-                    {
-                        let n = self.clone();
-                        let dir = self.inner.cfg.data_dir.join("media");
-                        tokio::spawn(async move {
-                            if let Err(e) = n.download(id, dir).await {
-                                debug!("auto-download falhou: {e:#}");
-                            }
-                        });
+                    if let Some(f) = file {
+                        self.maybe_auto_download(id, &f);
                     }
                 }
                 let _ = s.tx.send(Wire::Ack { id });
@@ -891,7 +1175,7 @@ impl Node {
                     && m.peer == peer
                     && m.outgoing
                 {
-                    let _ = st.set_delivered(&id);
+                    let _ = st.mark_delivered(&id, &s.device);
                     self.emit(Event::Message { peer, id, new: false });
                 }
             }
@@ -915,22 +1199,97 @@ impl Node {
                     self.emit(Event::Typing { peer });
                 }
             }
+            Wire::HistoryRequest { limit } => {
+                if state != Some(FriendState::Friend) {
+                    return;
+                }
+                let msgs = st.messages(&peer, limit.min(HISTORY_LIMIT) as usize).unwrap_or_default();
+                let items: Vec<HistItem> = msgs
+                    .into_iter()
+                    .map(|m| HistItem {
+                        id: m.id,
+                        ts: m.ts,
+                        body: m.body,
+                        file: m.file,
+                        by_sender: m.outgoing,
+                        deleted: m.deleted,
+                    })
+                    .collect();
+                let n = items.len();
+                if n == 0 {
+                    let _ = s.tx.send(Wire::History { items: vec![], done: true });
+                }
+                for (i, chunk) in items.chunks(100).enumerate() {
+                    let done = (i + 1) * 100 >= n;
+                    let _ = s.tx.send(Wire::History { items: chunk.to_vec(), done });
+                }
+            }
+            Wire::History { items, done } => {
+                if state != Some(FriendState::Friend) {
+                    return;
+                }
+                let mut count = 0;
+                for it in items {
+                    let m = Message {
+                        id: it.id,
+                        peer,
+                        // escrita por ele = recebida por mim
+                        outgoing: !it.by_sender,
+                        ts: it.ts,
+                        body: it.body.chars().take(8000).collect(),
+                        file: it.file.clone(),
+                        file_path: None,
+                        status: MsgStatus::Delivered,
+                        deleted: it.deleted,
+                    };
+                    if st.insert_message(&m).unwrap_or(false) {
+                        count += 1;
+                        if let Some(f) = &it.file
+                            && !it.deleted
+                        {
+                            self.maybe_auto_download(it.id, f);
+                        }
+                    }
+                }
+                if done || count > 0 {
+                    self.emit(Event::History { peer, count });
+                }
+            }
+            Wire::CloneWarning => {
+                self.emit(Event::Security(
+                    "Um amigo viu duas cópias deste aparelho online ao mesmo tempo. Se você não abriu o Carillon em outro PC com um backup, alguém pode ter copiado sua conta: use \"Revogar outros aparelhos\" nas Configurações.".into(),
+                ));
+            }
         }
     }
 
-    fn became_friend(&self, peer: EndpointId, nick: &str, s: &Session) {
+    fn maybe_auto_download(&self, id: MsgId, f: &FileMeta) {
+        if is_image(&f.name) && f.size <= AUTO_DOWNLOAD_IMAGE {
+            let n = self.clone();
+            let dir = self.inner.cfg.data_dir.join("media");
+            tokio::spawn(async move {
+                if let Err(e) = n.download(id, dir).await {
+                    debug!("auto-download falhou: {e:#}");
+                }
+            });
+        }
+    }
+
+    fn became_friend(&self, nick: &str, s: &Session) {
         self.emit(Event::FriendsChanged);
         self.emit(Event::Notice(format!("Agora você e {nick} são amigos")));
-        self.flush(&peer, s);
-        self.emit(Event::Presence { peer, online: true });
+        self.on_friend_session(s);
     }
 
     // ---------- arquivos ----------
 
-    async fn serve_file(&self, peer: EndpointId, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
+    /// Serve um arquivo de uma conversa com `user`: os que eu mandei e também
+    /// os que ele mandou e eu guardei (assim um aparelho novo dele recupera
+    /// os próprios arquivos).
+    async fn serve_file(&self, user: UserId, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
         let req: FileRequest = read_frame(&mut recv).await?.context("pedido vazio")?;
         let m = self.message(&req.id).context("arquivo desconhecido")?;
-        if m.peer != peer || !m.outgoing || m.deleted {
+        if m.peer != user || m.deleted || self.friend(&user).map(|f| f.state) != Some(FriendState::Friend) {
             bail!("sem permissão");
         }
         let path = m.file_path.context("sem caminho")?;
@@ -962,7 +1321,11 @@ impl Node {
     async fn download_inner(&self, id: MsgId, dir: PathBuf) -> Result<()> {
         let m = self.message(&id).context("mensagem não existe")?;
         let meta = m.file.clone().context("sem arquivo")?;
-        let s = self.session(&m.peer).context("o amigo está offline")?;
+        let s = self
+            .sessions_of(&m.peer)
+            .into_iter()
+            .max_by_key(|s| s.since)
+            .context("o amigo está offline")?;
         let (mut send, mut recv) = s.conn.open_bi().await?;
         send.write_u8(STREAM_FILE).await?;
         write_frame(&mut send, &FileRequest { id, offset: 0 }).await?;
@@ -1008,6 +1371,12 @@ impl Node {
         }
         Ok(())
     }
+}
+
+struct PeerCtx {
+    nick: String,
+    avatar: Vec<u8>,
+    code: Option<String>,
 }
 
 trait HasherExt {
