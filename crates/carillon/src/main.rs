@@ -11,6 +11,7 @@ mod screen_ui;
 mod party_ui;
 mod phone_ui;
 mod fun_ui;
+mod thumbs;
 mod tray;
 mod voice_ui;
 
@@ -196,6 +197,7 @@ enum Msg {
     Composer(String),
     Editor(iced::widget::text_editor::Action),
     Fun(fun_ui::FMsg),
+    ThumbReady(String, bool),
     Send,
     Attach,
     Picked(Vec<PathBuf>),
@@ -361,6 +363,8 @@ struct App {
     editor: iced::widget::text_editor::Content,
     /// O que o editor tem hoje (para saber quando `composer` mudou por fora).
     editor_text: String,
+    /// Imagens do chat esperando miniatura.
+    thumb_queue: Vec<String>,
     fun: fun_ui::FunUi,
     messages: Vec<Message>,
     media: HashMap<String, (image::Handle, f32, f32)>,
@@ -563,21 +567,57 @@ impl App {
         self.my_code = n.my_code();
     }
 
+    /// Imagem para o chat: a original se for pequena; senão a miniatura (gerada em segundo
+    /// plano; até lá, um espaço vazio do mesmo tamanho).
+    pub(crate) fn media_handle(&mut self, p: &str, w: u32, h: u32) -> image::Handle {
+        let Some(n) = &self.node else { return image::Handle::from_path(p) };
+        if fun_ui::is_gif(p) || !thumbs::needed(w, h) {
+            return image::Handle::from_path(p);
+        }
+        let t = thumbs::path_for(n.data_dir(), std::path::Path::new(p));
+        if t.exists() {
+            return image::Handle::from_path(t);
+        }
+        if !self.thumb_queue.iter().any(|x| x == p) {
+            self.thumb_queue.push(p.to_string());
+        }
+        image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0])
+    }
+
+    /// Gera as miniaturas que faltam (uma tarefa por imagem, fora da tela).
+    fn make_thumbs(&mut self) -> Task<Msg> {
+        let Some(n) = &self.node else { return Task::none() };
+        let dir = n.data_dir().to_path_buf();
+        Task::batch(self.thumb_queue.drain(..).map(|p| {
+            let dir = dir.clone();
+            Task::future(async move {
+                let p2 = p.clone();
+                let ok = tokio::task::spawn_blocking(move || {
+                    let src = std::path::Path::new(&p2);
+                    thumbs::make(src, &thumbs::path_for(&dir, src)).map_err(|e| tracing::warn!("miniatura de {p2}: {e:#}")).is_ok()
+                })
+                .await
+                .unwrap_or(false);
+                Msg::ThumbReady(p, ok)
+            })
+        }))
+    }
+
     fn reload_messages(&mut self) {
         if matches!(self.view, Some(View::Channel(..))) {
             return self.reload_gmessages();
         }
         let (Some(n), Some(View::Dm(peer))) = (&self.node, self.view) else { return };
         self.messages = n.messages(&peer, 400);
-        for m in &self.messages {
-            if let (Some(f), Some(p)) = (&m.file, &m.file_path)
-                && is_image(&f.name)
-                && !self.media.contains_key(p)
+        let paths: Vec<String> = self.messages.iter().filter(|m| m.file.as_ref().is_some_and(|f| is_image(&f.name))).filter_map(|m| m.file_path.clone()).collect();
+        for p in &paths {
+            if !self.media.contains_key(p)
                 && let Ok((w, h)) = ::image::image_dimensions(p)
             {
                 // Cabe em 420×320 sem ampliar.
                 let s = (420.0 / w as f32).min(320.0 / h as f32).min(1.0);
-                self.media.insert(p.clone(), (image::Handle::from_path(p), w as f32 * s, h as f32 * s));
+                let h0 = self.media_handle(p, w, h);
+                self.media.insert(p.clone(), (h0, w as f32 * s, h as f32 * s));
             }
         }
     }
@@ -597,7 +637,19 @@ impl App {
             let thumb = if is_image(&name) {
                 ::image::image_dimensions(&path).ok().map(|(w, h)| {
                     let s = (150.0 / w as f32).min(110.0 / h as f32).min(1.0);
-                    (image::Handle::from_path(&path), w as f32 * s, h as f32 * s)
+                    // prévia pequena (uma foto grande inteira pesa dezenas de MB)
+                    let hd = if thumbs::needed(w, h) {
+                        ::image::open(&path)
+                            .ok()
+                            .map(|i| {
+                                let t = i.thumbnail(300, 220).to_rgba8();
+                                image::Handle::from_rgba(t.width(), t.height(), t.into_raw())
+                            })
+                            .unwrap_or_else(|| image::Handle::from_path(&path))
+                    } else {
+                        image::Handle::from_path(&path)
+                    };
+                    (hd, w as f32 * s, h as f32 * s)
                 })
             } else {
                 None
@@ -751,7 +803,10 @@ impl App {
     // ------------------------------------------------------------ update
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
-        let t = self.update_inner(msg);
+        let mut t = self.update_inner(msg);
+        if !self.thumb_queue.is_empty() {
+            t = Task::batch([t, self.make_thumbs()]);
+        }
         // `composer` mudou por fora (enviar, citar, editar, menção...): o editor acompanha
         if self.composer != self.editor_text {
             self.editor = iced::widget::text_editor::Content::with_text(&self.composer);
@@ -764,6 +819,15 @@ impl App {
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Fun(m) => self.update_fun(m),
+            Msg::ThumbReady(p, ok) => {
+                let Some(n) = &self.node else { return Task::none() };
+                let t = thumbs::path_for(n.data_dir(), std::path::Path::new(&p));
+                if let Some(e) = self.media.get_mut(&p) {
+                    // falhou: usa o original mesmo
+                    e.0 = image::Handle::from_path(if ok { t } else { PathBuf::from(&p) });
+                }
+                Task::none()
+            }
             Msg::Editor(a) => {
                 let edit = a.is_edit();
                 self.editor.perform(a);

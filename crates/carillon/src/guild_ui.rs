@@ -221,7 +221,8 @@ impl App {
                 && let Ok((w, h)) = ::image::image_dimensions(&p)
             {
                 let s = (420.0 / w as f32).min(320.0 / h as f32).min(1.0);
-                self.media.insert(p.clone(), (image::Handle::from_path(&p), w as f32 * s, h as f32 * s));
+                let h0 = self.media_handle(&p, w, h);
+                self.media.insert(p.clone(), (h0, w as f32 * s, h as f32 * s));
             }
         }
     }

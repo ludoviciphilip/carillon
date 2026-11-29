@@ -195,6 +195,18 @@ async fn main() -> anyhow::Result<()> {
         }
         guild_say(&node, g, say.clone(), None);
     }
+    // BOT_GUILD_FILES="a.jpg;b.gif": manda esses arquivos no 1º canal da 1ª guilda (testes de memória)
+    if let Ok(files) = std::env::var("BOT_GUILD_FILES") {
+        let n = node.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let Some(g) = n.guilds().first().map(|s| s.id) else { return };
+            let Some(ch) = n.guild(&g).and_then(|s| s.text_channels().next().map(|c| c.id)) else { return };
+            for f in files.split(';').filter(|f| !f.is_empty()) {
+                eprintln!("arquivo {f}: {:?}", n.guild_send_file(&g, &ch, f.into(), "").await.map(|_| ()));
+            }
+        });
+    }
     if let Ok(code) = std::env::var("BOT_GUILD_JOIN") {
         match node.join_guild(&code) {
             Ok(name) => eprintln!("entrando em {name}"),

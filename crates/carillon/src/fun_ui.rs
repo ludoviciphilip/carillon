@@ -398,10 +398,12 @@ impl std::fmt::Debug for Decoded {
 }
 
 /// Quantas animações ficam na memória ao mesmo tempo.
-const MAX_ANIMS: usize = 32;
+const MAX_ANIMS: usize = 24;
 /// Tamanho máximo de cada quadro (os GIFs aparecem pequenos no chat).
-const MAX_SIDE: u32 = 360;
-const MAX_FRAMES: usize = 200;
+const MAX_SIDE: u32 = 320;
+const MAX_FRAMES: usize = 150;
+/// Memória máxima de uma animação (quadros RGBA).
+const MAX_ANIM_BYTES: usize = 24 << 20;
 
 fn decode_gif(path: &Path) -> Option<Decoded> {
     decode_gif_from(std::io::BufReader::new(std::fs::File::open(path).ok()?))
@@ -410,12 +412,21 @@ fn decode_gif(path: &Path) -> Option<Decoded> {
 fn decode_gif_from<R: std::io::BufRead + std::io::Seek>(f: R) -> Option<Decoded> {
     use ::image::AnimationDecoder;
     let dec = ::image::codecs::gif::GifDecoder::new(f).ok()?;
-    let mut out = Vec::new();
+    let mut out: Vec<(Vec<u8>, u32)> = Vec::new();
     let (mut w, mut h) = (0, 0);
-    for fr in dec.into_frames().take(MAX_FRAMES) {
+    // de quantos em quantos quadros guardamos (dobra quando passa do orçamento)
+    let mut stride = 1usize;
+    for (i, fr) in dec.into_frames().take(MAX_FRAMES * 4).enumerate() {
         let fr = fr.ok()?;
         let (n, d) = fr.delay().numer_denom_ms();
         let ms = if d == 0 { 100 } else { (n / d).max(20) };
+        if i % stride != 0 {
+            // quadro pulado: o tempo dele fica com o anterior
+            if let Some(last) = out.last_mut() {
+                last.1 += ms;
+            }
+            continue;
+        }
         let mut buf = fr.into_buffer();
         let (bw, bh) = buf.dimensions();
         let s = (MAX_SIDE as f32 / bw as f32).min(MAX_SIDE as f32 / bh as f32).min(1.0);
@@ -424,6 +435,12 @@ fn decode_gif_from<R: std::io::BufRead + std::io::Seek>(f: R) -> Option<Decoded>
         }
         (w, h) = buf.dimensions();
         out.push((buf.into_raw(), ms));
+        let bytes: usize = out.iter().map(|f| f.0.len()).sum();
+        if bytes > MAX_ANIM_BYTES || out.len() > MAX_FRAMES {
+            // metade dos quadros, cada um durando o dobro
+            out = out.chunks(2).map(|c| (c[0].0.clone(), c.iter().map(|x| x.1).sum())).collect();
+            stride *= 2;
+        }
     }
     (out.len() > 1).then_some(Decoded { w, h, frames: out })
 }
@@ -1121,6 +1138,25 @@ mod tests {
         assert!(search_emojis("risada").iter().any(|e| e.as_str() == "😂"));
         assert!(search_emojis("heart").len() > 5);
         assert!(GROUPS.iter().all(|g| !g.emojis.is_empty()));
+    }
+
+    #[test]
+    fn gif_longo_cabe_no_orcamento() {
+        use ::image::{Frame, codecs::gif::GifEncoder};
+        let mut b = Vec::new();
+        {
+            let mut enc = GifEncoder::new_with_speed(&mut b, 30);
+            for i in 0..400u32 {
+                let img = ::image::RgbaImage::from_fn(320, 320, |x, _| ::image::Rgba([(x + i) as u8, 0, 0, 255]));
+                enc.encode_frame(Frame::from_parts(img, 0, 0, ::image::Delay::from_numer_denom_ms(50, 1))).unwrap();
+            }
+        }
+        let d = decode_gif_from(std::io::Cursor::new(b)).unwrap();
+        let bytes: usize = d.frames.iter().map(|f| f.0.len()).sum();
+        let total: u32 = d.frames.iter().map(|f| f.1).sum();
+        assert!(bytes <= MAX_ANIM_BYTES && d.frames.len() <= MAX_FRAMES, "{} quadros, {bytes} bytes", d.frames.len());
+        // a duração total se mantém (400 × 50 ms)
+        assert!((19_000..=21_000).contains(&total), "{total} ms");
     }
 
     #[test]
