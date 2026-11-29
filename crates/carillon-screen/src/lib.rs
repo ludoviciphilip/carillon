@@ -67,6 +67,9 @@ pub enum Source {
     TestPattern { width: u32, height: u32 },
     /// "Câmera" de teste: rosto sintético que se mexe.
     TestCamera,
+    /// Tela de teste PARADA: entrega uma imagem e depois nada (como o Windows faz quando
+    /// nada muda na tela).
+    TestStatic { width: u32, height: u32 },
 }
 
 impl Source {
@@ -108,6 +111,7 @@ pub fn capture(source: Source, max_fps: u32, on_frame: FrameFn) -> Result<Captur
     match source {
         Source::TestPattern { width, height } => test_pattern(width as usize, height as usize, false, on_frame, stop.clone(), ended.clone()),
         Source::TestCamera => test_pattern(1280, 720, true, on_frame, stop.clone(), ended.clone()),
+        Source::TestStatic { width, height } => test_static(width as usize, height as usize, on_frame, stop.clone(), ended.clone()),
         Source::System => system(max_fps.max(1), on_frame, stop.clone(), ended.clone())?,
         Source::Camera(name) => camera::capture(name, 1280, 720, max_fps.max(1), on_frame, stop.clone(), ended.clone())?,
     }
@@ -127,6 +131,18 @@ fn system(fps: u32, f: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) -
 #[cfg(not(any(target_os = "linux", windows)))]
 fn system(_: u32, _: FrameFn, _: Arc<AtomicBool>, _: Arc<AtomicBool>) -> Result<()> {
     Err(anyhow::anyhow!("compartilhar a tela ainda não funciona neste sistema"))
+}
+
+/// Tela parada: uma imagem só e depois silêncio até parar.
+fn test_static(w: usize, h: usize, mut f: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        let buf: Vec<u8> = (0..w * h).flat_map(|i| [(i % 200) as u8, 60, 120, 255]).collect();
+        f(RawFrame { width: w, height: h, stride: w * 4, order: Order::Bgra, data: &buf });
+        while !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        ended.store(true, Ordering::Relaxed);
+    });
 }
 
 /// Tela de teste: degradê que anda, blocos de "texto" e um quadrado que quica, a 30 fps.
@@ -385,6 +401,12 @@ impl Sharer {
         self.sh.key.store(true, Ordering::Relaxed);
     }
 
+    /// `request_key` que pode ir para outra thread.
+    pub fn key_requester(&self) -> impl Fn() + Send + Sync + 'static {
+        let sh = self.sh.clone();
+        move || sh.key.store(true, Ordering::Relaxed)
+    }
+
     pub fn stop(&self) {
         self.cap.stop();
         self.sh.stop.store(true, Ordering::Relaxed);
@@ -442,15 +464,24 @@ fn encode_loop(sh: Arc<Shared>, q: Quality, cam: bool, mut out: impl FnMut(Encod
     let mut congest_count = 0u32;
     let (mut win_start, mut win_frames, mut win_bytes) = (Instant::now(), 0u32, 0usize);
     let start = Instant::now();
+    // última imagem: com a tela parada (o Windows não manda nada novo) ela é recodificada
+    // quando alguém pede um quadro-chave, senão quem entra fica sem imagem para sempre
+    let mut last_yuv: Option<YUVBuffer> = None;
     while !sh.stop.load(Ordering::Relaxed) {
-        let yuv = {
+        let fresh = {
             let mut slot = sh.slot.lock();
             if slot.is_none() {
                 sh.cv.wait_for(&mut slot, Duration::from_millis(200));
             }
             slot.take()
         };
-        let Some(yuv) = yuv else { continue };
+        let stale_key = fresh.is_none() && last_yuv.is_some() && sh.key.load(Ordering::Relaxed) && last_key.elapsed() > Duration::from_millis(500);
+        if let Some(y) = fresh {
+            last_yuv = Some(y);
+        } else if !stale_key {
+            continue;
+        }
+        let Some(yuv) = last_yuv.as_ref() else { continue };
         // quadro-chave pedido (no máximo 2 por segundo) ou a cada 10 s
         let want = sh.key.load(Ordering::Relaxed);
         if (want && last_key.elapsed() > Duration::from_millis(500)) || last_key.elapsed() > Duration::from_secs(10) {
@@ -459,7 +490,7 @@ fn encode_loop(sh: Arc<Shared>, q: Quality, cam: bool, mut out: impl FnMut(Encod
         }
         let ts = openh264::Timestamp::from_millis(start.elapsed().as_millis() as u64);
         let (w, h) = yuv.dimensions();
-        let res = enc.encode_at(&yuv, ts);
+        let res = enc.encode_at(yuv, ts);
         let (data, key) = match res {
             Ok(bs) => {
                 let key = matches!(bs.frame_type(), FrameType::IDR | FrameType::I);
@@ -660,6 +691,27 @@ mod tests {
         assert!(px[0] > 30 && px[2] > 30, "pixel {px:?}");
         assert!(s.thumbnail().is_some());
         assert!(s.thumbnail().is_none(), "só entrega miniatura nova");
+    }
+
+    /// Tela parada (o Windows não manda imagem nova): quem entra depois pede um quadro-chave
+    /// e tem que recebê-lo mesmo assim.
+    #[test]
+    fn tela_parada_ainda_manda_quadro_chave() {
+        let got = Arc::new(Mutex::new(Vec::<(Instant, bool)>::new()));
+        let g2 = got.clone();
+        let s = Sharer::start(Source::TestStatic { width: 1280, height: 720 }, Quality { height: 720, fps: 30 }, move |e| {
+            g2.lock().push((Instant::now(), e.key));
+            Feedback::default()
+        })
+        .unwrap();
+        thread::sleep(Duration::from_millis(1500));
+        assert_eq!(got.lock().len(), 1, "só a primeira imagem");
+        let asked = Instant::now();
+        s.request_key();
+        thread::sleep(Duration::from_millis(1000));
+        s.stop();
+        let got = got.lock().clone();
+        assert!(got.iter().any(|(t, k)| *k && *t > asked), "pediu um quadro-chave com a tela parada e não veio ({} quadros)", got.len());
     }
 
     #[test]

@@ -263,6 +263,12 @@ impl Node {
         }
     }
 
+    /// Alguém assistindo está esperando um quadro-chave? (Com a tela parada nenhum quadro
+    /// sai, então o pedido não volta pelo `SendReport`: quem compartilha consulta aqui.)
+    pub fn media_needs_key(&self, kind: MediaKind) -> bool {
+        self.media().watchers.iter().any(|((_, k), w)| *k == kind && w.need_key)
+    }
+
     /// Manda um quadro codificado para quem está assistindo.
     pub fn media_send(&self, kind: MediaKind, seq: u32, key: bool, data: Vec<u8>) -> SendReport {
         let sessions = self.inner.sessions.lock().unwrap().clone();

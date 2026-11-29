@@ -12,7 +12,7 @@ CARILLON_DATA_DIR=$D/b CARILLON_DOWNLOADS=$D/b-dl BOT_SILENT=1 BOT_ANSWER=1 BOT_
   "$BOT" Bruno >"$D/b.code" 2>"$D/b.log" &
 B=$!
 for _ in $(seq 50); do [ -s "$D/b.code" ] && break; sleep 0.2; done
-CARILLON_DATA_DIR=$D/a CARILLON_DOWNLOADS=$D/a-dl BOT_SILENT=1 BOT_ADD="$(cat "$D/b.code")" BOT_CALL=1 BOT_SCREEN=1 BOT_VOICE_MUTED=1 \
+CARILLON_DATA_DIR=$D/a CARILLON_DOWNLOADS=$D/a-dl BOT_SILENT=1 BOT_ADD="$(cat "$D/b.code")" BOT_CALL=1 BOT_SCREEN=${SCREEN:-1} BOT_VOICE_MUTED=1 \
   "$BOT" Ana >"$D/a.code" 2>"$D/a.log" &
 A=$!
 sleep "$SECS"
@@ -21,4 +21,5 @@ grep -hE "ligando|atendendo|ao vivo|assistindo|panic" "$D"/*.log || true
 grep -h "^tela:" "$D/b.log" | tail -4
 last=$(grep -h "^tela:" "$D/b.log" | tail -1 | awk '{print $2}')
 echo "Bruno decodificou ${last:-0} quadros"
-[ "${last:-0}" -ge $(( (SECS - 8) * 20 )) ]
+# tela parada: basta chegar imagem (1 quadro-chave); animada: ~20 fps
+if [ "${SCREEN:-1}" = static ]; then [ "${last:-0}" -ge 1 ]; else [ "${last:-0}" -ge $(( (SECS - 8) * 20 )) ]; fi

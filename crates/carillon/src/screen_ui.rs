@@ -469,6 +469,17 @@ impl App {
             }
             SMsg::Tick => {
                 let mut tasks = Vec::new();
+                // tela/câmera parada: quem acabou de entrar precisa de um quadro-chave mesmo assim
+                if let Some(s) = &self.sc.sharer
+                    && n.media_needs_key(MediaKind::Screen)
+                {
+                    s.request_key();
+                }
+                if let Some(s) = &self.sc.camera
+                    && n.media_needs_key(MediaKind::Camera)
+                {
+                    s.request_key();
+                }
                 if let Some(v) = self.sc.viewer.clone() {
                     if let Some(p) = v.take() {
                         self.sc.last_frame = Some(Instant::now());

@@ -66,7 +66,13 @@ fn voice_engine(n: &Node) -> carillon_voice::Engine {
 fn screen_share(n: &Node) -> carillon_screen::Sharer {
     use carillon_screen::*;
     let n2 = n.clone();
-    Sharer::start(Source::TestPattern { width: 1920, height: 1080 }, Quality::default(), move |e| {
+    // BOT_SCREEN=static: tela parada (uma imagem só, como o Windows sem nada mudando)
+    let src = if std::env::var("BOT_SCREEN").as_deref() == Ok("static") {
+        Source::TestStatic { width: 1920, height: 1080 }
+    } else {
+        Source::TestPattern { width: 1920, height: 1080 }
+    };
+    let s = Sharer::start(src, Quality::default(), move |e| {
         if n2.screen_sharing().is_none() {
             let r = n2.screen_start(carillon_core::ScreenInfo { width: e.width, height: e.height, fps: 30 });
             eprintln!("tela ao vivo: {r:?}");
@@ -74,7 +80,16 @@ fn screen_share(n: &Node) -> carillon_screen::Sharer {
         let r = n2.screen_send(e.seq, e.key, e.data);
         Feedback { want_key: r.want_key, congested: r.congested }
     })
-    .expect("transmitir")
+    .expect("transmitir");
+    // como a interface faz no Tick: quem entrou pede quadro-chave mesmo sem imagem nova
+    let (n3, key) = (n.clone(), s.key_requester());
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(500));
+        if n3.media_needs_key(carillon_core::MediaKind::Screen) {
+            key();
+        }
+    });
+    s
 }
 
 fn camera_share(n: &Node) -> carillon_screen::Sharer {
