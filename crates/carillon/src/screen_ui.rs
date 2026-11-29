@@ -529,6 +529,9 @@ impl App {
                         self.toast("A câmera parou (foi desconectada?).");
                     }
                 }
+                if let Some(note) = carillon_screen::take_capture_note() {
+                    self.toast(note);
+                }
                 if let Some(s) = self.sc.sharer.clone() {
                     if !self.sc.thumb_pending
                         && let Some(t) = s.thumbnail()

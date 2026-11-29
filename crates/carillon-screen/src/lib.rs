@@ -95,6 +95,18 @@ impl Capture {
     }
 }
 
+/// Aviso da captura para mostrar ao usuário (ex.: o Windows não manda imagem).
+pub fn take_capture_note() -> Option<String> {
+    #[cfg(windows)]
+    {
+        win::take_note()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop();

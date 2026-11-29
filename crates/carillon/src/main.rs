@@ -42,13 +42,30 @@ pub(crate) const DEFAULT_DEV: &str = "Padrão do sistema";
 
 pub fn main() -> iced::Result {
     update::remember_exe();
+    // uma instância só: a segunda chama a primeira para a frente e sai
+    let data_dir = carillon_core::Config::from_env().data_dir;
     if std::env::var_os("RUST_LOG").is_some() {
         tracing_subscriber::fmt()
             .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
             .init();
+    } else {
+        // sem RUST_LOG: registro em <dados>/carillon.log (para diagnosticar no PC dos outros)
+        let _ = std::fs::create_dir_all(&data_dir);
+        let path = data_dir.join("carillon.log");
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 5 << 20) {
+            let _ = std::fs::rename(&path, data_dir.join("carillon.old.log"));
+        }
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new(
+                    "warn,carillon=info,carillon_screen=info,carillon_watch=info,carillon_voice=info,carillon_phone=info",
+                ))
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(f))
+                .init();
+            tracing::info!("Carillon {} iniciando ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
+        }
     }
-    // uma instância só: a segunda chama a primeira para a frente e sai
-    let data_dir = carillon_core::Config::from_env().data_dir;
     // reiniciado pela atualização: espera a cópia antiga soltar a trava (em vez de
     // chamá-la para a frente e sair, o que deixava o app fechado ou travado)
     let restarted = std::env::args().any(|a| a == RESTARTED_ARG);
