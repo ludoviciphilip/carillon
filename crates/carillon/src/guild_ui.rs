@@ -138,6 +138,7 @@ pub enum GMsg {
     Edit(MsgId),
     /// Insere `@usuario ` no compositor.
     Mention(String),
+    GIconMade(Result<Vec<u8>, String>),
 }
 
 /// Paleta de cores de cargos (estilo Discord, ajustada ao tema).
@@ -547,13 +548,21 @@ impl App {
                 .map(|p| Msg::G(GMsg::GIconPicked(p)));
             }
             GMsg::GIconPicked(p) => {
-                if let (Some(p), Some(Modal::Guild(GModal::Settings(s)))) = (p, &mut self.modal) {
-                    match carillon_core::make_avatar(&p) {
+                if let Some(p) = p {
+                    return Task::future(async move {
+                        let r = tokio::task::spawn_blocking(move || carillon_core::make_avatar(&p).map_err(|e| format!("{e:#}"))).await;
+                        Msg::G(GMsg::GIconMade(r.unwrap_or_else(|e| Err(e.to_string()))))
+                    });
+                }
+            }
+            GMsg::GIconMade(r) => {
+                if let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal {
+                    match r {
                         Ok(b) => {
                             s.icon_handle = Some(image::Handle::from_bytes(b.clone()));
                             s.icon = Some(b);
                         }
-                        Err(e) => s.msg = Some(Err(err(e))),
+                        Err(e) => s.msg = Some(Err(e)),
                     }
                 }
             }

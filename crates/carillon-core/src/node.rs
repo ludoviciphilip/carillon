@@ -1597,7 +1597,58 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
 }
 
 /// Lê uma imagem qualquer e devolve um avatar PNG 128×128 (recorte central).
+/// Tamanho máximo de uma foto de perfil/ícone (o que os outros aceitam).
+pub const MAX_AVATAR: usize = 256 * 1024;
+
+/// GIF animado → quadrado 128 (ou menor) que caiba em `MAX_AVATAR`, ainda animado.
+/// `None` = tem um quadro só.
+fn animated_avatar(path: &Path) -> Result<Option<Vec<u8>>> {
+    use image::{AnimationDecoder, Frame, codecs::gif::{GifDecoder, GifEncoder, Repeat}};
+    let dec = GifDecoder::new(std::io::BufReader::new(std::fs::File::open(path)?))?;
+    let frames: Vec<Frame> = dec.into_frames().take(300).collect::<std::result::Result<_, _>>()?;
+    if frames.len() < 2 {
+        return Ok(None);
+    }
+    // tenta tamanhos e "pulos" de quadros até caber
+    for (side, step) in [(128u32, 1usize), (112, 1), (96, 1), (96, 2), (80, 2), (64, 2), (64, 3), (48, 4)] {
+        let mut out = Vec::new();
+        {
+            let mut enc = GifEncoder::new_with_speed(&mut out, 10);
+            enc.set_repeat(Repeat::Infinite)?;
+            let mut i = 0;
+            while i < frames.len() {
+                let f = &frames[i];
+                // junta o tempo dos quadros pulados
+                let ms: u32 = frames[i..(i + step).min(frames.len())]
+                    .iter()
+                    .map(|f| {
+                        let (n, d) = f.delay().numer_denom_ms();
+                        if d == 0 { 100 } else { n / d }
+                    })
+                    .sum();
+                let img = f.buffer();
+                let (w, h) = img.dimensions();
+                let s = w.min(h);
+                let sq = image::imageops::crop_imm(img, (w - s) / 2, (h - s) / 2, s, s).to_image();
+                let small = image::imageops::resize(&sq, side, side, image::imageops::FilterType::Triangle);
+                enc.encode_frame(Frame::from_parts(small, 0, 0, image::Delay::from_numer_denom_ms(ms.max(20), 1)))?;
+                i += step;
+            }
+        }
+        if out.len() <= MAX_AVATAR {
+            return Ok(Some(out));
+        }
+    }
+    anyhow::bail!("esse GIF é pesado demais para foto (mesmo pequeno passa de 256 KB); tente um mais curto")
+}
+
 pub fn make_avatar(path: &Path) -> Result<Vec<u8>> {
+    // GIF animado: continua animado (versões antigas mostram o primeiro quadro)
+    if std::fs::read(path).is_ok_and(|b| b.starts_with(b"GIF8"))
+        && let Some(g) = animated_avatar(path)?
+    {
+        return Ok(g);
+    }
     let img = image::open(path).with_context(|| format!("abrindo {}", path.display()))?;
     let (w, h) = (img.width(), img.height());
     let side = w.min(h);

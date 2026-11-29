@@ -207,7 +207,100 @@ pub fn expand_shortcodes(s: &str) -> String {
     out
 }
 
-// ------------------------------------------------------------------ GIFs (KLIPY)
+// ------------------------------------------------------------------ GIFs colados
+
+/// `src` da primeira `<img>` de um HTML copiado de uma página.
+pub fn img_src(html: &str) -> Option<String> {
+    let i = html.find("<img")?;
+    let tag = &html[i..html[i..].find('>').map_or(html.len(), |j| i + j)];
+    let k = tag.find("src=")? + 4;
+    let q = tag[k..].chars().next()?;
+    let v = if q == '"' || q == '\'' { tag[k + 1..].split(q).next()? } else { tag[k..].split([' ', '>']).next()? };
+    let v = v.replace("&amp;", "&");
+    v.starts_with("http").then_some(v)
+}
+
+/// Um link (sozinho) que provavelmente leva a um GIF.
+pub fn gif_link(s: &str) -> bool {
+    if !(s.starts_with("https://") || s.starts_with("http://")) || s.contains(char::is_whitespace) || s.len() > 2000 {
+        return false;
+    }
+    let rest = s.split_once("://").map(|x| x.1).unwrap_or("");
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = path.split(['?', '#']).next().unwrap_or("").to_lowercase();
+    let host = host.to_lowercase();
+    path.ends_with(".gif")
+        || ["tenor.com", "giphy.com", "gph.is", "klipy.com", "gfycat.com"].iter().any(|h| host == *h || host.ends_with(&format!(".{h}")))
+}
+
+/// Nome estável pelo conteúdo (o mesmo GIF colado duas vezes não duplica).
+fn gif_name(b: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    format!("gif-{:016x}.gif", h.finish())
+}
+
+/// Baixa o GIF de um link (direto, ou de uma página do Tenor/Giphy pelo `og:image`) e
+/// guarda na sua coleção. `Ok(None)`: o link não tem GIF.
+pub async fn fetch_gif(url: String, lib: Option<PathBuf>) -> Result<Option<PathBuf>, String> {
+    let c = crate::update::client().map_err(|e| format!("{e:#}"))?;
+    let get = |u: String| {
+        let c = c.clone();
+        async move {
+            let r = c.get(&u).header("User-Agent", "Mozilla/5.0 (Carillon)").timeout(Duration::from_secs(20)).send().await.map_err(|e| format!("{e}"))?;
+            let r = r.error_for_status().map_err(|e| format!("{e}"))?;
+            if r.content_length().unwrap_or(0) > 20 << 20 {
+                return Err("arquivo grande demais".to_string());
+            }
+            r.bytes().await.map(|b| b.to_vec()).map_err(|e| format!("{e}"))
+        }
+    };
+    let mut body = get(url).await?;
+    if !body.starts_with(b"GIF8") {
+        // página: procura a imagem principal
+        let html = String::from_utf8_lossy(&body).into_owned();
+        let mut cands = Vec::new();
+        for key in ["og:image:secure_url", "og:image", "twitter:image", "og:url"] {
+            let mut rest = html.as_str();
+            while let Some(i) = rest.find(&format!("\"{key}\"")) {
+                let tag_start = rest[..i].rfind('<').unwrap_or(0);
+                let tag_end = rest[i..].find('>').map_or(rest.len(), |j| i + j);
+                let tag = &rest[tag_start..tag_end];
+                if let Some(k) = tag.find("content=\"") {
+                    let v = tag[k + 9..].split('"').next().unwrap_or("").replace("&amp;", "&");
+                    if v.starts_with("http") && !cands.contains(&v) {
+                        cands.push(v);
+                    }
+                }
+                rest = &rest[tag_end..];
+            }
+        }
+        cands.sort_by_key(|u| !u.split('?').next().unwrap_or("").ends_with(".gif"));
+        let mut found = None;
+        for u in cands.into_iter().take(3) {
+            if let Ok(b) = get(u).await
+                && b.starts_with(b"GIF8")
+            {
+                found = Some(b);
+                break;
+            }
+        }
+        match found {
+            Some(b) => body = b,
+            None => return Ok(None),
+        }
+    }
+    let dir = lib.unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{e}"))?;
+    let path = dir.join(gif_name(&body));
+    if !path.exists() {
+        std::fs::write(&path, &body).map_err(|e| format!("{e}"))?;
+    }
+    Ok(Some(path))
+}
+
+// ------------------------------------------------------------------ GIFs (KLIPY, opcional)
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GifHit {
@@ -305,14 +398,17 @@ impl std::fmt::Debug for Decoded {
 }
 
 /// Quantas animações ficam na memória ao mesmo tempo.
-const MAX_ANIMS: usize = 16;
+const MAX_ANIMS: usize = 32;
 /// Tamanho máximo de cada quadro (os GIFs aparecem pequenos no chat).
 const MAX_SIDE: u32 = 360;
 const MAX_FRAMES: usize = 200;
 
 fn decode_gif(path: &Path) -> Option<Decoded> {
+    decode_gif_from(std::io::BufReader::new(std::fs::File::open(path).ok()?))
+}
+
+fn decode_gif_from<R: std::io::BufRead + std::io::Seek>(f: R) -> Option<Decoded> {
     use ::image::AnimationDecoder;
-    let f = std::io::BufReader::new(std::fs::File::open(path).ok()?);
     let dec = ::image::codecs::gif::GifDecoder::new(f).ok()?;
     let mut out = Vec::new();
     let (mut w, mut h) = (0, 0);
@@ -385,10 +481,13 @@ pub enum FMsg {
     Preview(String, Result<PathBuf, String>),
     GifSend(GifHit),
     SendFile(PathBuf),
+    /// GIF pronto para ir junto da próxima mensagem (e o link que foi colado, para tirar do texto).
+    Attach(PathBuf, Option<String>),
+    LinkFailed(String, String),
+    Nothing,
     Downloaded(Result<PathBuf, String>),
     Favorite(String),
-    KeyInput(String),
-    KeySave,
+    Forget(PathBuf),
     Decoded(String, Option<Decoded>),
     Allocated(String, usize, Result<image::Allocation, image::Error>),
     Tick,
@@ -406,12 +505,28 @@ pub struct FunUi {
     gif_hits: Vec<GifHit>,
     /// Prévia baixada de cada resultado (id → arquivo).
     previews: HashMap<String, PathBuf>,
-    key_input: String,
     pub sending: bool,
     pub anims: HashMap<String, Slot>,
     /// GIFs desenhados neste quadro (a tela pede; o Tick decodifica).
     seen: RefCell<HashSet<String>>,
     clock: Option<Instant>,
+    /// Fotos de perfil / ícones em GIF: onde mostrar e qual animação.
+    avatar_targets: Vec<(AvatarTarget, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AvatarTarget {
+    Me,
+    Friend(carillon_core::EndpointId),
+    Member(carillon_core::EndpointId),
+    Icon(carillon_core::guild::GuildId),
+}
+
+fn bytes_key(b: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    format!("avatar:{:016x}", h.finish())
 }
 
 impl FunUi {
@@ -422,7 +537,7 @@ impl FunUi {
 
     /// Precisa do relógio de animação?
     pub fn ticking(&self) -> bool {
-        self.open == Some(Tab::Gif) || self.anims.values().any(|s| matches!(s, Slot::Ready(_) | Slot::Loading)) || !self.seen.borrow().is_empty()
+        self.open == Some(Tab::Gif) || !self.avatar_targets.is_empty() || self.anims.values().any(|s| matches!(s, Slot::Ready(_) | Slot::Loading)) || !self.seen.borrow().is_empty()
     }
 }
 
@@ -433,6 +548,95 @@ pub fn is_gif(name: &str) -> bool {
 impl App {
     fn fun_dir(&self, sub: &str) -> Option<PathBuf> {
         self.node.as_ref().map(|n| n.data_dir().join(sub))
+    }
+
+    /// (A cada segundo) acha fotos/ícones em GIF e pede para decodificar os novos.
+    pub(crate) fn scan_gif_avatars(&mut self) -> Task<Msg> {
+        let Some(n) = self.node.clone() else { return Task::none() };
+        let mut found: Vec<(AvatarTarget, &[u8])> = Vec::new();
+        let me = n.me().1;
+        if me.starts_with(b"GIF8") {
+            found.push((AvatarTarget::Me, &me));
+        }
+        for f in &self.friends {
+            if f.avatar.starts_with(b"GIF8") {
+                found.push((AvatarTarget::Friend(f.id), &f.avatar));
+            }
+        }
+        for g in &self.guilds {
+            if g.icon.starts_with(b"GIF8") {
+                found.push((AvatarTarget::Icon(g.id), &g.icon));
+            }
+            for m in g.members.values() {
+                if m.avatar.starts_with(b"GIF8") {
+                    found.push((AvatarTarget::Member(m.user), &m.avatar));
+                }
+            }
+        }
+        let mut tasks = Vec::new();
+        let mut targets = Vec::new();
+        for (t, b) in found {
+            let key = bytes_key(b);
+            if !self.fun.anims.contains_key(&key) {
+                self.fun.anims.insert(key.clone(), Slot::Loading);
+                let (k2, bytes) = (key.clone(), b.to_vec());
+                tasks.push(Task::future(async move {
+                    let d = tokio::task::spawn_blocking(move || decode_gif_from(std::io::Cursor::new(bytes))).await.ok().flatten();
+                    Msg::Fun(FMsg::Decoded(k2, d))
+                }));
+            }
+            targets.push((t, key));
+        }
+        self.fun.avatar_targets = targets;
+        Task::batch(tasks)
+    }
+
+    /// Põe o quadro atual das fotos animadas nos lugares onde elas aparecem.
+    fn apply_gif_avatars(&mut self) {
+        let t = self.fun.clock.map_or(0, |c| c.elapsed().as_millis() as u32);
+        for (target, key) in self.fun.avatar_targets.clone() {
+            let Some(Slot::Ready(a)) = self.fun.anims.get(&key) else { continue };
+            if !a.ready() {
+                continue;
+            }
+            a.last_seen.set(Instant::now());
+            let Some(h) = a.frame(t).map(|f| f.handle().clone()) else { continue };
+            match target {
+                AvatarTarget::Me => self.me_avatar = Some(h),
+                AvatarTarget::Friend(id) => {
+                    if let Some(e) = self.avatars.get_mut(&id) {
+                        e.1 = h;
+                    }
+                }
+                AvatarTarget::Member(id) => {
+                    if let Some(e) = self.mavatars.get_mut(&id) {
+                        e.1 = h;
+                    }
+                }
+                AvatarTarget::Icon(g) => {
+                    if let Some(e) = self.icons.get_mut(&g) {
+                        e.1 = h;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Guarda um GIF na sua coleção (`<dados>/gifs`).
+    pub(crate) fn save_gif(&self, path: &Path) {
+        let Some(d) = self.fun_dir("gifs") else { return };
+        if path.parent() == Some(d.as_path()) {
+            return;
+        }
+        if let Ok(b) = std::fs::read(path)
+            && b.starts_with(b"GIF8")
+        {
+            let _ = std::fs::create_dir_all(&d);
+            let to = d.join(gif_name(&b));
+            if !to.exists() {
+                let _ = std::fs::write(to, b);
+            }
+        }
     }
 
     fn favorites(&self) -> Vec<PathBuf> {
@@ -520,7 +724,7 @@ impl App {
             FMsg::Tab(t) => {
                 self.fun.open = Some(t);
                 if t == Tab::Gif {
-                    let first = self.fun.gif_hits.is_empty() && !self.fun.gif_loading;
+                    let first = klipy_key(self).is_some() && self.fun.gif_hits.is_empty() && !self.fun.gif_loading;
                     return Task::batch([if first { self.gif_search() } else { Task::none() }, operation::focus("gif-search")]);
                 }
                 return operation::focus("emoji-search");
@@ -598,25 +802,32 @@ impl App {
                 }
             }
             FMsg::SendFile(p) => return self.send_gif_file(p),
-            FMsg::Favorite(path) => {
-                let Some(d) = self.fun_dir("gifs") else { return Task::none() };
-                let _ = std::fs::create_dir_all(&d);
-                let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "gif.gif".into());
-                let to = d.join(&name);
-                match std::fs::copy(&path, &to) {
-                    Ok(_) => self.toast("⭐ GIF salvo nos favoritos (botão GIF › Favoritos)."),
-                    Err(e) => self.toast(format!("Não deu para salvar: {e}")),
+            FMsg::Attach(p, link) => {
+                if let Some(l) = link
+                    && let Some(i) = self.composer.rfind(&l)
+                {
+                    self.composer.replace_range(i..i + l.len(), "");
+                    self.composer = self.composer.trim_end().to_string();
                 }
+                self.add_attachments(vec![p]);
+                return operation::focus(COMPOSER);
             }
-            FMsg::KeyInput(s) => self.fun.key_input = s,
-            FMsg::KeySave => {
-                let k = self.fun.key_input.trim().to_string();
-                if let Some(n) = &self.node {
-                    let _ = n.set_setting("gif.key", Some(&k));
+            FMsg::Nothing => {}
+            FMsg::LinkFailed(url, e) => {
+                // deixa o link como texto, para mandar assim mesmo se quiser
+                if !self.composer.contains(&url) {
+                    self.composer = if self.composer.is_empty() { url } else { format!("{} {url}", self.composer) };
                 }
-                self.fun.key_input.clear();
-                self.fun.gif_hits.clear();
-                return self.gif_search();
+                self.toast(format!("Não deu para pegar o GIF desse link ({e}). Ficou como texto."));
+            }
+            FMsg::Favorite(path) => {
+                self.save_gif(Path::new(&path));
+                self.toast("⭐ GIF salvo nos seus GIFs (botão GIF).");
+            }
+            FMsg::Forget(path) => {
+                if self.fun_dir("gifs").is_some_and(|d| path.parent() == Some(d.as_path())) {
+                    let _ = std::fs::remove_file(&path);
+                }
             }
             FMsg::Decoded(path, d) => match d {
                 Some(d) => {
@@ -653,6 +864,7 @@ impl App {
                 if self.fun.clock.is_none() {
                     self.fun.clock = Some(Instant::now());
                 }
+                self.apply_gif_avatars();
                 // esquece animações que saíram da tela há um tempo
                 self.fun.anims.retain(|_, s| match s {
                     Slot::Ready(a) => a.last_seen.get().elapsed() < Duration::from_secs(20),
@@ -842,28 +1054,26 @@ impl App {
             }
         } else {
             content = content.push(
-                column![
-                    text("A busca de GIFs usa a KLIPY (o Tenor do Google fechou em 2026) e precisa de uma chave gratuita: crie em partner.klipy.com › API Keys e cole aqui. Sem chave, dá para mandar os GIFs favoritos e os do seu PC (arraste para a janela).")
-                        .size(12)
-                        .color(MUTED),
-                    row![
-                        text_input("Chave da KLIPY", &self.fun.key_input).on_input(|s| Msg::Fun(FMsg::KeyInput(s))).on_submit(Msg::Fun(FMsg::KeySave)).padding(8).size(13),
-                        button(text("Salvar").size(13).font(SEMIBOLD).color(ACCENT_INK)).padding([8, 12]).style(btn_primary).on_press(Msg::Fun(FMsg::KeySave)),
-                    ]
-                    .spacing(6),
-                ]
-                .spacing(8),
+                text("Copie um GIF em qualquer site (a imagem ou o link) e cole na conversa com Ctrl+V: ele vai animado para a conversa e fica guardado aqui. GIFs que você recebe têm ⭐ Favoritar.")
+                    .size(12)
+                    .color(MUTED),
             );
         }
         let favs = self.favorites();
         let mut list = column![].spacing(10);
         if !favs.is_empty() {
-            list = list.push(text("⭐ FAVORITOS").size(11).font(SEMIBOLD).color(FAINT));
+            list = list.push(text(format!("SEUS GIFS · {}", favs.len())).size(11).font(SEMIBOLD).color(FAINT));
             let mut grid = column![].spacing(6);
             for chunk in favs.chunks(3) {
                 let mut r = row![].spacing(6);
                 for p in chunk {
-                    r = r.push(self.gif_tile(p, W, 90.0, Msg::Fun(FMsg::SendFile(p.clone()))));
+                    let tile = self.gif_tile(p, W, 90.0, Msg::Fun(FMsg::SendFile(p.clone())));
+                    let del = tooltip(
+                        button(icon(&ICONS.x, 11.0, TEXT)).padding(3).style(round_btn).on_press(Msg::Fun(FMsg::Forget(p.clone()))),
+                        container(text("Tirar dos seus GIFs").size(12)).padding([5, 9]).style(toast),
+                        tooltip::Position::Top,
+                    );
+                    r = r.push(iced::widget::stack![tile, container(del).width(W).align_x(Alignment::End).padding(3)]);
                 }
                 grid = grid.push(r);
             }
@@ -911,6 +1121,31 @@ mod tests {
         assert!(search_emojis("risada").iter().any(|e| e.as_str() == "😂"));
         assert!(search_emojis("heart").len() > 5);
         assert!(GROUPS.iter().all(|g| !g.emojis.is_empty()));
+    }
+
+    #[test]
+    fn links_e_html() {
+        assert!(gif_link("https://tenor.com/view/cat-dance-gif-123"));
+        assert!(gif_link("https://media.giphy.com/media/abc/giphy.gif?cid=1"));
+        assert!(gif_link("https://exemplo.com/a/b.GIF"));
+        assert!(!gif_link("https://youtube.com/watch?v=x"));
+        assert!(!gif_link("olha https://tenor.com/x"));
+        assert_eq!(img_src(r#"<meta charset='utf-8'><img src="https://media.tenor.com/x/a.gif?a=1&amp;b=2" alt="x">"#).as_deref(), Some("https://media.tenor.com/x/a.gif?a=1&b=2"));
+        assert_eq!(img_src("<img src='data:image/png;base64,AAA'>"), None);
+    }
+
+    /// Rede de verdade: `cargo test -p carillon --bin carillon -- --ignored gifs_da_internet`
+    #[test]
+    #[ignore]
+    fn gifs_da_internet() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let dir = std::env::temp_dir().join("carillon-gif-teste");
+        for u in std::env::var("GIF_URLS").unwrap_or_default().split(' ').filter(|s| !s.is_empty()) {
+            let r = rt.block_on(fetch_gif(u.to_string(), Some(dir.clone())));
+            let ok = matches!(&r, Ok(Some(p)) if std::fs::read(p).unwrap().starts_with(b"GIF8"));
+            println!("{u} -> {r:?}");
+            assert!(ok, "{u}");
+        }
     }
 
     #[test]

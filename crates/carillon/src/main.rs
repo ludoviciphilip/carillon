@@ -218,6 +218,7 @@ enum Msg {
     DraftRelay(bool),
     PickAvatar,
     AvatarPicked(Option<PathBuf>),
+    AvatarMade(Result<Vec<u8>, String>),
     SaveDraft,
     DismissToast(u64),
     Acct(account::AcctMsg),
@@ -251,6 +252,13 @@ enum Msg {
 #[derive(Debug, Clone)]
 enum Clip {
     Image(PathBuf),
+    /// Imagem copiada de uma página: o endereço original pode ser um GIF animado (a
+    /// imagem na área de transferência é só o primeiro quadro, em PNG).
+    ImageFrom(PathBuf, String),
+    /// Link colado que parece GIF (tenor, giphy, .gif...).
+    GifLink(String),
+    /// Só HTML com uma `<img>` (sem a imagem em si): usa se for GIF.
+    HtmlImg(String),
     Files(Vec<PathBuf>),
     Nothing,
     Error(String),
@@ -277,6 +285,12 @@ fn read_clipboard(dir: &std::path::Path) -> Clip {
             return Clip::Files(files);
         }
     }
+    let html_src = cb.get().html().ok().and_then(|h| fun_ui::img_src(&h));
+    if let Ok(t) = cb.get_text()
+        && fun_ui::gif_link(t.trim())
+    {
+        return Clip::GifLink(t.trim().to_string());
+    }
     match cb.get_image() {
         Ok(img) => {
             let Some(buf) =
@@ -290,11 +304,17 @@ fn read_clipboard(dir: &std::path::Path) -> Clip {
             let name = chrono::Local::now().format("imagem-colada-%Y%m%d-%H%M%S.png").to_string();
             let path = dir.join(name);
             match buf.save(&path) {
-                Ok(()) => Clip::Image(path),
+                Ok(()) => match html_src {
+                    Some(src) => Clip::ImageFrom(path, src),
+                    None => Clip::Image(path),
+                },
                 Err(e) => Clip::Error(e.to_string()),
             }
         }
-        Err(_) => Clip::Nothing,
+        Err(_) => match html_src {
+            Some(src) => Clip::HtmlImg(src),
+            None => Clip::Nothing,
+        },
     }
 }
 
@@ -613,7 +633,8 @@ impl App {
 
     fn open_view(&mut self, v: View) -> Task<Msg> {
         self.sc.show_room = false;
-        self.pt.show_music = false;
+        // a atividade aberta continua no topo; expandida, recolhe para mostrar o que foi aberto
+        self.pt.expanded = false;
         if self.view != Some(v) {
             // Anexos não "vazam" para outra conversa.
             for a in self.attachments.drain(..) {
@@ -815,7 +836,7 @@ impl App {
                     ]);
                 }
                 if let Ok(v) = std::env::var("CARILLON_START_VIEW")
-                    && (v == "voice" || v == "voice-vol" || v.starts_with("screen") || v.starts_with("camera") || v.starts_with("party") || v == "music")
+                    && (v == "voice" || v == "voice-vol" || v.starts_with("screen") || v.starts_with("camera") || v.starts_with("party") || v.starts_with("music"))
                     && let Some(s) = self.guilds.first().cloned()
                     && let Some(c) = s.channels.iter().find(|c| c.voice)
                 {
@@ -998,7 +1019,7 @@ impl App {
             Msg::Node(e) => self.on_event(e),
             Msg::Tick => {
                 self.phone_tick();
-                let party = self.party_tick();
+                let party = Task::batch([self.party_tick(), self.scan_gif_avatars()]);
                 // teste: troca para o celular no meio da chamada (como alguém faria nas Configurações)
                 if let Ok(s) = std::env::var("CARILLON_TEST_SWITCH_PHONE")
                     && let Ok(s) = s.parse::<u64>()
@@ -1152,6 +1173,25 @@ impl App {
                 if let Some(e) = fun_ui::shortcode_suggestions(&self.composer).first() {
                     return self.update_fun(fun_ui::FMsg::Shortcode(e.as_str().to_string()));
                 }
+                // só um link de GIF: manda o GIF (como arquivo), não o link
+                if self.attachments.is_empty() && fun_ui::gif_link(self.composer.trim()) {
+                    let url = self.composer.trim().to_string();
+                    self.composer.clear();
+                    let lib = self.node.as_ref().map(|n| n.data_dir().join("gifs"));
+                    return Task::future(async move {
+                        match fun_ui::fetch_gif(url.clone(), lib).await {
+                            Ok(Some(p)) => Msg::Fun(fun_ui::FMsg::SendFile(p)),
+                            Ok(None) => Msg::Fun(fun_ui::FMsg::LinkFailed(url, "esse link não tem um GIF".into())),
+                            Err(e) => Msg::Fun(fun_ui::FMsg::LinkFailed(url, e)),
+                        }
+                    });
+                }
+                // GIFs enviados entram na sua coleção (botão GIF)
+                for a in &self.attachments {
+                    if fun_ui::is_gif(&a.name) {
+                        self.save_gif(&a.path);
+                    }
+                }
                 if let (Some(n), Some(View::Channel(g, ch))) = (self.node.clone(), self.view) {
                     if let Some(id) = self.editing {
                         match n.guild_edit(&g, &id, &self.composer) {
@@ -1237,6 +1277,43 @@ impl App {
                         self.add_attachments(paths);
                     }
                     Clip::Image(path) => self.add_attachments(vec![path]),
+                    Clip::ImageFrom(png, src) => {
+                        // tenta o original (GIF animado); se não for GIF, fica o PNG
+                        let lib = self.node.as_ref().map(|n| n.data_dir().join("gifs"));
+                        return Task::future(async move {
+                            match fun_ui::fetch_gif(src, lib).await {
+                                Ok(Some(gif)) => {
+                                    let _ = std::fs::remove_file(&png);
+                                    Msg::Fun(fun_ui::FMsg::Attach(gif, None))
+                                }
+                                _ => Msg::Fun(fun_ui::FMsg::Attach(png, None)),
+                            }
+                        });
+                    }
+                    Clip::HtmlImg(src) => {
+                        let lib = self.node.as_ref().map(|n| n.data_dir().join("gifs"));
+                        return Task::future(async move {
+                            match fun_ui::fetch_gif(src, lib).await {
+                                Ok(Some(gif)) => Msg::Fun(fun_ui::FMsg::Attach(gif, None)),
+                                _ => Msg::Fun(fun_ui::FMsg::Nothing),
+                            }
+                        });
+                    }
+                    Clip::GifLink(url) => {
+                        let lib = self.node.as_ref().map(|n| n.data_dir().join("gifs"));
+                        self.toast("Baixando o GIF…");
+                        return Task::future(async move {
+                            let r = fun_ui::fetch_gif(url.clone(), lib).await;
+                            Msg::Fun(fun_ui::FMsg::Attach(
+                                match r {
+                                    Ok(Some(p)) => p,
+                                    Ok(None) => return Msg::Fun(fun_ui::FMsg::LinkFailed(url, "esse link não tem um GIF".into())),
+                                    Err(e) => return Msg::Fun(fun_ui::FMsg::LinkFailed(url, e)),
+                                },
+                                Some(url),
+                            ))
+                        });
+                    }
                     Clip::Nothing => {}
                     Clip::Error(e) => self.toast(format!("Não consegui ler a área de transferência: {e}")),
                 }
@@ -1384,7 +1461,13 @@ impl App {
             .map(Msg::AvatarPicked),
             Msg::AvatarPicked(p) => {
                 let Some(p) = p else { return Task::none() };
-                let res = carillon_core::make_avatar(&p);
+                // GIF animado leva um tempo para reduzir: fora da tela
+                Task::future(async move {
+                    let r = tokio::task::spawn_blocking(move || carillon_core::make_avatar(&p).map_err(|e| format!("{e:#}"))).await;
+                    Msg::AvatarMade(r.unwrap_or_else(|e| Err(e.to_string())))
+                })
+            }
+            Msg::AvatarMade(res) => {
                 match &mut self.modal {
                     Some(Modal::Settings(d)) => match res {
                         Ok(bytes) => {
@@ -1957,12 +2040,33 @@ impl App {
     }
 
     fn main(&self) -> Element<'_, Msg> {
-        if let Some(st) = self.stage().or_else(|| self.party_stage()) {
+        if let Some(st) = self.stage() {
             return container(st).width(Length::Fill).height(Length::Fill).style(bg(MAIN)).into();
         }
-        if let Some(m) = self.music_view() {
-            return container(m).width(Length::Fill).height(Length::Fill).style(bg(MAIN)).into();
+        // atividade (vídeo/música): no topo com o chat/sala embaixo, ou expandida
+        let video = self.party_stage();
+        let music = if video.is_none() { self.music_view() } else { None };
+        let docked = match (video, music) {
+            (Some(v), _) => Some((v, true)),
+            (None, Some(m)) => Some((m, false)),
+            _ => None,
+        };
+        let docked = match docked {
+            Some((d, _)) if self.pt.expanded => return container(d).width(Length::Fill).height(Length::Fill).style(bg(MAIN)).into(),
+            d => d,
+        };
+        let base = self.main_base();
+        match docked {
+            Some((d, is_video)) => {
+                let top = container(d).width(Length::Fill).style(bg(MAIN));
+                let top = if is_video { top.height(Length::FillPortion(3)) } else { top };
+                column![top, container(space()).width(Length::Fill).height(1).style(bg(LINE2)), container(base).width(Length::Fill).height(Length::FillPortion(2))].into()
+            }
+            None => base,
         }
+    }
+
+    fn main_base(&self) -> Element<'_, Msg> {
         if self.sc.show_room
             && let Some(n) = &self.node
             && let Some(carillon_core::Room::Channel(g, c)) = n.voice_state().room

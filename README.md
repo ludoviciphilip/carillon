@@ -195,6 +195,8 @@ Os "servidores" do Discord, sem servidor nenhum:
 |---|---|
 | ![](docs/ouvir-junto.png) | ![](docs/atividades.png) |
 
+- A atividade abre **no topo**, com o chat ou a sala embaixo (dá para continuar conversando e
+  trocar de canal); **Expandir** ocupa a área toda.
 - Botão **Atividades** no painel de voz: busca no **YouTube Music** (músicas) ou no YouTube
   (vídeos), ou cola um link. ▶ toca agora; **+** põe na fila.
 - **Ouvir junto**: todo mundo na sala ouve, cada um no próprio PC (só o áudio Opus, nada de
@@ -213,11 +215,15 @@ Os "servidores" do Discord, sem servidor nenhum:
 - **Várias linhas**: Enter envia, **Shift+Enter** quebra a linha (a caixa cresce até ~10 linhas).
 - **Emojis**: botão 🙂 na caixa de mensagem (categorias, busca em português ou inglês, recentes) e
   **atalhos** `:nome:` com sugestões enquanto você digita (`:fire` → 🔥; Enter escolhe a primeira).
-- **GIFs**: botão GIF. A busca usa a [KLIPY](https://klipy.com) (o Tenor do Google fechou a API em
-  junho de 2026) e precisa de uma chave gratuita (`partner.klipy.com`), colada no próprio painel ou
-  embutida na compilação (`CARILLON_KLIPY_KEY`). O GIF escolhido vai **como arquivo** pela conexão
-  direta: quem recebe não fala com a KLIPY. Sem chave dá para mandar os **favoritos** (⭐ Favoritar
-  em qualquer GIF recebido) e GIFs do PC.
+- **GIFs sem depender de ninguém**: copie um GIF em qualquer site (a imagem ou o link — Tenor,
+  Giphy, ou qualquer `.gif`) e cole com **Ctrl+V**. O Carillon baixa o GIF original (a imagem
+  copiada do navegador é só o primeiro quadro; o endereço vem junto no HTML da área de
+  transferência; nas páginas do Tenor/Giphy usa o `og:image`), anexa e **guarda na sua coleção**
+  (botão GIF). Mandar só um link de GIF também envia o GIF em si. O GIF vai **como arquivo** pela
+  conexão direta. ⭐ Favoritar guarda GIFs recebidos. (Busca na KLIPY só se houver uma chave em
+  `CARILLON_KLIPY_KEY`.)
+- **Fotos de perfil e ícones de guilda em GIF** continuam animados (reduzidos para até 128 px e
+  256 KB; versões antigas mostram o primeiro quadro).
 - GIFs **animam** no chat: os quadros (até 360 px, 200 quadros) são decodificados uma vez e
   reservados na placa de vídeo; no máximo 16 animações ao mesmo tempo, e as que saem da tela são
   liberadas.

@@ -219,7 +219,7 @@ impl App {
             VMsg::Join(room) | VMsg::Accept(room) => {
                 if n.voice_state().room == Some(room) {
                     self.sc.show_room = matches!(room, Room::Channel(..));
-                    self.pt.show_music = false;
+                    self.pt.expanded = false;
                     return Task::none();
                 }
                 if n.voice_state().room.is_some() {
@@ -320,7 +320,6 @@ impl App {
                 {
                     self.vc.shot_screen = true;
                     self.sc.show_room = true;
-                    self.pt.show_music = false;
                     if view == "camera" {
                         return self.update_screen(crate::screen_ui::SMsg::Camera);
                     }

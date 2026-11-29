@@ -46,6 +46,8 @@ pub enum PMsg {
     Volume(f32),
     /// Tela da música (fila, capa) no centro.
     ShowMusic(bool),
+    /// Atividade ocupando a área toda (true) ou no topo, com o chat embaixo (false).
+    Expand(bool),
     Opened(u64, Result<ResolvedBox, String>),
     Tick,
     Allocated(u64, Result<image::Allocation, image::Error>, u32, u32),
@@ -76,6 +78,7 @@ pub struct PartyUi {
     /// Saí da música (por padrão todo mundo ouve).
     pub music_left: bool,
     pub show_music: bool,
+    pub expanded: bool,
     pub player: Option<Arc<Player>>,
     /// Item sendo aberto (ID, geração).
     opening: Option<(String, u64)>,
@@ -444,10 +447,11 @@ impl App {
             }
             PMsg::ShowMusic(v) => {
                 self.pt.show_music = v;
-                if v {
-                    self.sc.show_room = false;
+                if !v {
+                    self.pt.expanded = false;
                 }
             }
+            PMsg::Expand(v) => self.pt.expanded = v,
             PMsg::Opened(g, r) => {
                 if self.pt.opening.as_ref().is_none_or(|(_, og)| *og != g) {
                     return Task::none();
@@ -553,8 +557,15 @@ impl App {
         // capturas de tela: entra sozinho
         if std::env::var("CARILLON_START_VIEW").is_ok_and(|v| v.starts_with("party") || v.starts_with("music")) && !self.pt.joined {
             self.pt.joined = true;
-            if std::env::var("CARILLON_START_VIEW").is_ok_and(|v| v == "music") {
+            if std::env::var("CARILLON_START_VIEW").is_ok_and(|v| v.starts_with("music")) {
                 self.pt.show_music = true;
+            }
+            // "...-chat": abre o canal de texto (a atividade fica no topo)
+            if std::env::var("CARILLON_START_VIEW").is_ok_and(|v| v.ends_with("-chat"))
+                && let Some(g) = self.guilds.first().map(|g| g.id)
+                && let Some(ch) = self.state(&g).and_then(|s| s.text_channels().next().map(|c| c.id))
+            {
+                return self.open_view(crate::View::Channel(g, ch)).chain(self.party_sync());
             }
         }
         // alguém começou algo novo: avisa
@@ -868,27 +879,44 @@ impl App {
                 .width(Length::Fill)
                 .clip(true),
                 text(quality).size(12).color(FAINT),
-                button(row![icon(&ICONS.plus, 14.0, TEXT), text("Adicionar").size(13).font(MEDIUM)].spacing(6).align_y(Alignment::Center))
-                    .padding([7, 12])
-                    .style(btn_secondary)
-                    .on_press(Msg::P(PMsg::Open(PartyKind::Video))),
-                tooltip(
-                    button(icon(if self.sc.fullscreen { &ICONS.minimize } else { &ICONS.maximize }, 17.0, TEXT))
-                        .padding(8)
-                        .style(btn_ghost)
-                        .on_press(Msg::S(crate::screen_ui::SMsg::Fullscreen)),
-                    container(text(if self.sc.fullscreen { "Sair da tela cheia (Esc)" } else { "Tela cheia" }).size(12)).padding([5, 9]).style(toast),
-                    tooltip::Position::Bottom,
-                ),
-                button(row![icon(&ICONS.x, 15.0, TEXT), text("Sair do vídeo").size(13).font(MEDIUM)].spacing(6).align_y(Alignment::Center))
-                    .padding([7, 12])
-                    .style(btn_secondary)
-                    .on_press(Msg::P(PMsg::Leave)),
-                tooltip(
-                    button(text("Encerrar").size(13).font(MEDIUM)).padding([7, 12]).style(btn_danger).on_press(Msg::P(PMsg::End)),
-                    container(text("Encerrar o vídeo para todos").size(12)).padding([5, 9]).style(toast),
-                    tooltip::Position::Bottom,
-                ),
+                {
+                    // no topo (compacto): só ícones, para o título caber
+                    let compact = !self.pt.expanded && !self.sc.fullscreen;
+                    let ib = |ic: &'static iced::widget::svg::Handle, label: &'static str, tip: &'static str, m: Msg, danger: bool| -> Element<'_, Msg> {
+                        let inner: Element<_> = if compact {
+                            icon(ic, 16.0, if danger { BAD } else { TEXT }).into()
+                        } else {
+                            row![icon(ic, 14.0, if danger { BAD } else { TEXT }), text(label).size(13).font(MEDIUM)].spacing(6).align_y(Alignment::Center).into()
+                        };
+                        tooltip(
+                            button(inner).padding(if compact { [8, 8] } else { [7, 12] }).style(if danger { btn_danger } else { btn_secondary }).on_press(m),
+                            container(text(tip).size(12)).padding([5, 9]).style(toast),
+                            tooltip::Position::Bottom,
+                        )
+                        .into()
+                    };
+                    let ex = self.pt.expanded;
+                    row![
+                        ib(&ICONS.plus, "Adicionar", "Adicionar vídeo (agora ou na fila)", Msg::P(PMsg::Open(PartyKind::Video)), false),
+                        ib(
+                            if ex { &ICONS.minimize } else { &ICONS.maximize },
+                            if ex { "Recolher" } else { "Expandir" },
+                            if ex { "Voltar a mostrar o chat embaixo" } else { "Ocupar a área toda (o chat fica escondido)" },
+                            Msg::P(PMsg::Expand(!ex)),
+                            false
+                        ),
+                        ib(
+                            &ICONS.monitor,
+                            if self.sc.fullscreen { "Sair da tela cheia" } else { "Tela cheia" },
+                            if self.sc.fullscreen { "Sair da tela cheia (Esc)" } else { "Tela cheia" },
+                            Msg::S(crate::screen_ui::SMsg::Fullscreen),
+                            false
+                        ),
+                        ib(&ICONS.x, "Sair do vídeo", "Parar de assistir (só você)", Msg::P(PMsg::Leave), false),
+                        ib(&ICONS.phone_off, "Encerrar", "Encerrar o vídeo para todos", Msg::P(PMsg::End), true),
+                    ]
+                    .spacing(8)
+                },
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -896,7 +924,7 @@ impl App {
         .padding([10, 16])
         .style(bg(MAIN));
         let video = iced::widget::stack![container(pic).width(Length::Fill).height(Length::Fill).style(bg(iced::Color::BLACK)), overlay];
-        let middle: Element<_> = if s.queue.is_empty() || self.sc.fullscreen {
+        let middle: Element<_> = if s.queue.is_empty() || self.sc.fullscreen || !self.pt.expanded {
             video.into()
         } else {
             row![
@@ -957,7 +985,12 @@ impl App {
                     container(text("Parar a música e limpar a fila para todos").size(12)).padding([5, 9]).style(toast),
                     tooltip::Position::Bottom,
                 ),
-                button(icon(&ICONS.x, 16.0, MUTED)).padding(7).style(btn_ghost).on_press(Msg::P(PMsg::ShowMusic(false))),
+                self.expand_button(),
+                tooltip(
+                    button(icon(&ICONS.x, 16.0, MUTED)).padding(7).style(btn_ghost).on_press(Msg::P(PMsg::ShowMusic(false))),
+                    container(text("Esconder (a música continua; o mini player fica no painel de voz)").size(12)).padding([5, 9]).style(toast),
+                    tooltip::Position::Bottom,
+                ),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -965,8 +998,9 @@ impl App {
         .padding([12, 18])
         .width(Length::Fill)
         .style(header_bar);
+        let side = if self.pt.expanded { 168.0 } else { 96.0 };
         let now = row![
-            self.cover(&thumb_of(&s.current.id), 168.0, 168.0),
+            self.cover(&thumb_of(&s.current.id), side, side),
             column![
                 text(s.current.title.clone()).size(22).font(SEMIBOLD),
                 text(s.current.artist.clone()).size(15).color(MUTED),
@@ -979,7 +1013,32 @@ impl App {
         ]
         .spacing(20)
         .align_y(Alignment::Center);
+        if !self.pt.expanded {
+            // no topo, compacta: o chat continua embaixo
+            let next: Element<_> = match s.queue.first() {
+                Some(nx) => text(format!("A seguir: {} — {}{}", nx.title, nx.artist, if s.queue.len() > 1 { format!(" (+{} na fila)", s.queue.len() - 1) } else { String::new() }))
+                    .size(12)
+                    .color(FAINT)
+                    .wrapping(text::Wrapping::None)
+                    .into(),
+                None => text("Fila vazia: use \"Adicionar\" para pôr mais.").size(12).color(FAINT).into(),
+            };
+            return Some(column![header, container(column![now, next].spacing(8)).padding([12, 18])].into());
+        }
         let queue = column![text(format!("A SEGUIR · {}", s.queue.len())).size(11).font(SEMIBOLD).color(FAINT), self.queue_list(&s, false)].spacing(10).width(Length::Fill);
         Some(column![header, container(column![now, queue].spacing(22)).padding(22).height(Length::Fill)].into())
+    }
+
+    fn expand_button(&self) -> Element<'_, Msg> {
+        let ex = self.pt.expanded;
+        tooltip(
+            button(row![icon(if ex { &ICONS.minimize } else { &ICONS.maximize }, 15.0, TEXT), text(if ex { "Recolher" } else { "Expandir" }).size(13).font(MEDIUM)].spacing(6).align_y(Alignment::Center))
+                .padding([7, 12])
+                .style(btn_secondary)
+                .on_press(Msg::P(PMsg::Expand(!ex))),
+            container(text(if ex { "Voltar a mostrar o chat embaixo" } else { "Ocupar a área toda (o chat fica escondido)" }).size(12)).padding([5, 9]).style(toast),
+            tooltip::Position::Bottom,
+        )
+        .into()
     }
 }
