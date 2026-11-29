@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "carillon"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "carillon-core"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1099,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "carillon-phone"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1136,7 +1136,7 @@ dependencies = [
 
 [[package]]
 name = "carillon-screen"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "ashpd 0.14.3",
@@ -1156,7 +1156,7 @@ dependencies = [
 
 [[package]]
 name = "carillon-voice"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "cpal",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "carillon-watch"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "openh264",

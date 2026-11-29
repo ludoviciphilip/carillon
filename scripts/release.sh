@@ -45,7 +45,7 @@ PY
 # manifesto assinado (binários + AppImage)
 cargo run -q -p carillon-core --example release -- sign "$V" "$NOTES" "$OUT"
 
-git tag -f "v$V" && git push -f origin "v$V"
+git tag -f "v$V" && git push -f origin "v$V" && git push origin HEAD:master
 gh release create "v$V" --title "Carillon $V" --notes-file "$NOTES" \
   "$OUT/Carillon-Setup.exe" "$OUT/carillon-windows.zip" "$OUT/carillon-windows-x86_64.exe" \
   "$OUT/Carillon-x86_64.AppImage" "$OUT/carillon_${V}_amd64.deb" "$OUT/carillon-bin-$V-1-x86_64.pkg.tar.zst" \
