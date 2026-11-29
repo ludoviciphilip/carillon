@@ -44,6 +44,7 @@ icons! {
     clapperboard => "clapperboard", play => "play", pause => "pause", rotate_ccw => "rotate-ccw", rotate_cw => "rotate-cw",
     smartphone => "smartphone", qr_code => "qr-code", refresh => "refresh-cw",
     music => "music", skip_forward => "skip-forward", list_music => "list-music", sparkles => "sparkles",
+    smile => "smile", star => "star",
 }
 
 pub fn icon<'a>(h: &svg::Handle, size: f32, color: Color) -> Svg<'a> {

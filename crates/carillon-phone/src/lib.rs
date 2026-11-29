@@ -313,6 +313,11 @@ async fn session(inner: Arc<Inner>, mut s: WebSocket) {
                         _ => {}
                     },
                     Message::Text(t) => {
+                        // diagnóstico da página (etapas do microfone, erros) vai para o registro
+                        if let Some(d) = t.strip_prefix("diag:") {
+                            tracing::info!("celular (página): {}", d.chars().take(400).collect::<String>());
+                            continue;
+                        }
                         if let Ok(h) = serde_json::from_str::<Hello>(&t) {
                             let name = if h.name.is_empty() { "Celular".to_string() } else { h.name.chars().take(60).collect() };
                             let st = Status { device: Some(name), mic: h.mic, speaker: h.speaker, camera: h.camera };

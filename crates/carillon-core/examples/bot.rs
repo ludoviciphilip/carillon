@@ -114,7 +114,7 @@ fn guild_say(n: &Node, g: GuildId, lines: String, image: Option<String>) {
         for line in lines.split('|').filter(|l| !l.is_empty()) {
             n.guild_typing(&g, &ch);
             tokio::time::sleep(Duration::from_millis(1800)).await;
-            let _ = n.guild_send(&g, &ch, line, None);
+            let _ = n.guild_send(&g, &ch, &line.replace("\\n", "\n"), None);
         }
         if let Some(p) = image {
             let _ = n.guild_send_file(&g, &ch, p.into(), "a vista da janela da taverna").await;

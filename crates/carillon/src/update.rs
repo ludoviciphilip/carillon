@@ -81,7 +81,7 @@ pub enum Progress {
     Done(Result<String, String>),
 }
 
-fn client() -> Result<reqwest::Client> {
+pub(crate) fn client() -> Result<reqwest::Client> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     Ok(reqwest::Client::builder()
         .user_agent(concat!("Carillon/", env!("CARGO_PKG_VERSION")))

@@ -85,6 +85,24 @@ function name() {
   return br ? `${dev} (${br})` : dev;
 }
 
+// Diagnóstico: cada etapa do microfone fica guardada no aparelho (sobrevive à página
+// reiniciar, o que alguns celulares fazem quando o navegador trava ao abrir o microfone)
+// e vai para o registro do Carillon no PC.
+function step(s) {
+  try { localStorage.setItem('carillon-mic-step', s); } catch (_) {}
+  report(s);
+}
+function report(s) { if (ws && ws.readyState === 1) ws.send('diag:' + s); }
+function stepDone() { try { localStorage.removeItem('carillon-mic-step'); } catch (_) {} }
+// a página reiniciou no meio de ligar o microfone? usa o modo seguro daqui em diante
+const crashedAt = (() => { try { return localStorage.getItem('carillon-mic-step'); } catch (_) { return null; } })();
+let safe = (() => { try { return localStorage.getItem('carillon-mic-safe') === '1'; } catch (_) { return false; } })();
+if (crashedAt) {
+  safe = true;
+  try { localStorage.setItem('carillon-mic-safe', '1'); localStorage.removeItem('carillon-mic-step'); } catch (_) {}
+}
+if (/modo=seguro/.test(location.search)) safe = true;
+
 function hello() {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify({ name: name(), mic: want.mic, speaker: want.speaker, camera: want.camera }));
 }
@@ -144,7 +162,7 @@ function loadAudio() {
 function diag() {
   const d = $('diag');
   if (!d) return;
-  d.textContent = ctx ? `áudio: ${ctx.state}, ${ctx.sampleRate} Hz, ${audioMode || '…'}` : '';
+  d.textContent = (ctx ? `áudio: ${ctx.state}, ${ctx.sampleRate} Hz, ${audioMode || '…'}` : '') + (safe ? ' · modo seguro' : '');
 }
 function setErr(id, msg) { const e = $(id); e.textContent = msg || ''; e.style.display = msg ? 'block' : 'none'; }
 
@@ -205,14 +223,33 @@ function scriptPlayer(c) {
   return node;
 }
 
+async function openMic() {
+  // modo seguro: sem pedidos especiais (alguns navegadores travam com eles)
+  const plain = { audio: true };
+  const fancy = { audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('este navegador não oferece microfone nesta página (abra no Chrome ou no Safari)');
+  try { return await navigator.mediaDevices.getUserMedia(safe ? plain : fancy); }
+  catch (e) {
+    if (safe || e.name === 'NotAllowedError') throw e;
+    step('pedido com ajustes falhou (' + e.name + '), tentando simples');
+    return await navigator.mediaDevices.getUserMedia(plain);
+  }
+}
+
 async function setMic(on) {
   setErr('mic-e');
   if (on) {
-    const c = audioNow();            // no toque, antes de qualquer espera
+    // modo normal: cria o som no toque (iPhone exige). Modo seguro: microfone primeiro.
+    let c = safe ? null : audioNow();
     try {
-      micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      step('pedindo o microfone' + (safe ? ' (modo seguro)' : ''));
+      micStream = await openMic();
+      step('microfone liberado');
+      if (!c) c = audioNow();
+      if (safe) { audioMode = 'script'; loading = Promise.resolve('script'); }
       await loadAudio();
       await c.resume().catch(() => {});
+      step(`som: ${c.state}, ${c.sampleRate} Hz, ${audioMode}`);
       const src = c.createMediaStreamSource(micStream);
       if (audioMode === 'worklet') {
         capNode = new AudioWorkletNode(c, 'carillon-cap');
@@ -223,9 +260,16 @@ async function setMic(on) {
         capNode = scriptCapture(c, src);
       }
       want.mic = true;
+      step('microfone ligado');
+      stepDone();
     } catch (e) {
+      stepDone();
       console.log('microfone', e);
-      setErr('mic-e', 'Não deu para ligar o microfone: ' + (e.name === 'NotAllowedError' ? 'o navegador não deu permissão (veja o cadeado/“aA” na barra de endereço).' : e.message || e.name));
+      report('erro no microfone: ' + e.name + ': ' + e.message);
+      setErr('mic-e', 'Não deu para ligar o microfone: ' + (e.name === 'NotAllowedError'
+        ? 'o navegador não deu permissão. Toque no cadeado (ou “aA”) ao lado do endereço › Permissões › Microfone › Permitir, e recarregue.'
+        : e.name === 'NotReadableError' ? 'outro app está usando o microfone (feche ligações, gravador, WhatsApp) e tente de novo.'
+        : e.message || e.name));
       if (micStream) micStream.getTracks().forEach((t) => t.stop());
       micStream = null; want.mic = false;
     }
@@ -326,7 +370,10 @@ function connect() {
   if (!token) { $('st').innerHTML = '<span class="err">Abra este endereço pelo QR do Carillon (falta o código).</span>'; return; }
   ws = new WebSocket(`wss://${location.host}/ws?t=${encodeURIComponent(token)}`);
   ws.binaryType = 'arraybuffer';
-  ws.onopen = () => { $('dot').classList.add('on'); $('st').textContent = 'Conectado ao Carillon'; hello(); };
+  ws.onopen = () => {
+    $('dot').classList.add('on'); $('st').textContent = 'Conectado ao Carillon'; hello();
+    report(`página aberta: ${navigator.userAgent}; modo seguro: ${safe}` + (crashedAt ? `; REINICIOU durante "${crashedAt}"` : ''));
+  };
   ws.onmessage = (e) => {
     if (typeof e.data === 'string') { try { used = JSON.parse(e.data); ui(); if (used.camera) sendFrames(); } catch (_) {} return; }
     const d = new DataView(e.data);
@@ -351,6 +398,8 @@ $('spk').onclick = () => setSpeaker(!want.speaker);
 $('cam').onclick = () => setCam(!want.camera);
 $('flip').onclick = async () => { facing = facing === 'user' ? 'environment' : 'user'; try { await startCam(); } catch (e) { alert(e.message); } };
 ui();
+diag();
+if (crashedAt) setErr('mic-e', 'A página reiniciou enquanto ligava o microfone (o navegador travou). Ativei o modo seguro: toque no microfone de novo.');
 connect();
 </script>
 </body>

@@ -204,6 +204,24 @@ Os "servidores" do Discord, sem servidor nenhum:
   próxima começa sozinha para todos (quem perceber primeiro avança; a revisão maior vale).
   Até 100 itens.
 
+## Mensagens: várias linhas, emojis e GIFs (fase 9)
+
+| Emojis | Várias linhas e GIF animado |
+|---|---|
+| ![](docs/emojis.png) | ![](docs/mensagens.png) |
+
+- **Várias linhas**: Enter envia, **Shift+Enter** quebra a linha (a caixa cresce até ~10 linhas).
+- **Emojis**: botão 🙂 na caixa de mensagem (categorias, busca em português ou inglês, recentes) e
+  **atalhos** `:nome:` com sugestões enquanto você digita (`:fire` → 🔥; Enter escolhe a primeira).
+- **GIFs**: botão GIF. A busca usa a [KLIPY](https://klipy.com) (o Tenor do Google fechou a API em
+  junho de 2026) e precisa de uma chave gratuita (`partner.klipy.com`), colada no próprio painel ou
+  embutida na compilação (`CARILLON_KLIPY_KEY`). O GIF escolhido vai **como arquivo** pela conexão
+  direta: quem recebe não fala com a KLIPY. Sem chave dá para mandar os **favoritos** (⭐ Favoritar
+  em qualquer GIF recebido) e GIFs do PC.
+- GIFs **animam** no chat: os quadros (até 360 px, 200 quadros) são decodificados uma vez e
+  reservados na placa de vídeo; no máximo 16 animações ao mesmo tempo, e as que saem da tela são
+  liberadas.
+
 ## Celular como microfone, alto-falante e câmera (fase 7)
 
 | No computador | No celular |

@@ -10,6 +10,7 @@ mod autostart;
 mod screen_ui;
 mod party_ui;
 mod phone_ui;
+mod fun_ui;
 mod tray;
 mod voice_ui;
 
@@ -193,6 +194,8 @@ enum Msg {
     CopyCode,
 
     Composer(String),
+    Editor(iced::widget::text_editor::Action),
+    Fun(fun_ui::FMsg),
     Send,
     Attach,
     Picked(Vec<PathBuf>),
@@ -334,6 +337,11 @@ struct App {
     add_code: String,
     add_status: Option<Result<String, String>>,
     composer: String,
+    /// Caixa de texto de várias linhas (o texto "oficial" continua em `composer`).
+    editor: iced::widget::text_editor::Content,
+    /// O que o editor tem hoje (para saber quando `composer` mudou por fora).
+    editor_text: String,
+    fun: fun_ui::FunUi,
     messages: Vec<Message>,
     media: HashMap<String, (image::Handle, f32, f32)>,
     progress: HashMap<MsgId, (u64, u64)>,
@@ -474,6 +482,11 @@ impl App {
             iced::time::every(update::EVERY).map(|_| Msg::UpdCheck(false)),
             if self.vc.active() {
                 iced::time::every(Duration::from_millis(100)).map(|_| Msg::V(voice_ui::VMsg::Tick))
+            } else {
+                Subscription::none()
+            },
+            if self.fun.ticking() && (self.focused || self.fun.decoding() || std::env::var_os("CARILLON_SCREENSHOT").is_some()) {
+                iced::time::every(Duration::from_millis(50)).map(|_| Msg::Fun(fun_ui::FMsg::Tick))
             } else {
                 Subscription::none()
             },
@@ -717,7 +730,29 @@ impl App {
     // ------------------------------------------------------------ update
 
     fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let t = self.update_inner(msg);
+        // `composer` mudou por fora (enviar, citar, editar, menção...): o editor acompanha
+        if self.composer != self.editor_text {
+            self.editor = iced::widget::text_editor::Content::with_text(&self.composer);
+            self.editor.perform(iced::widget::text_editor::Action::Move(iced::widget::text_editor::Motion::DocumentEnd));
+            self.editor_text = self.composer.clone();
+        }
+        t
+    }
+
+    fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
+            Msg::Fun(m) => self.update_fun(m),
+            Msg::Editor(a) => {
+                let edit = a.is_edit();
+                self.editor.perform(a);
+                if edit {
+                    let t = self.editor.text();
+                    self.editor_text = t.clone();
+                    return self.update_inner(Msg::Composer(t));
+                }
+                Task::none()
+            }
             Msg::NodeReady(node) => {
                 let onboarded = node.onboarded();
                 let phone = node.flag("phone.enabled", false);
@@ -1108,6 +1143,15 @@ impl App {
                 Task::none()
             }
             Msg::Send => {
+                self.fun.open = None;
+                // :atalhos: completos viram emoji
+                if self.composer.contains(':') {
+                    self.composer = fun_ui::expand_shortcodes(&self.composer);
+                }
+                // Enter com sugestão de :atalho aberta escolhe a primeira
+                if let Some(e) = fun_ui::shortcode_suggestions(&self.composer).first() {
+                    return self.update_fun(fun_ui::FMsg::Shortcode(e.as_str().to_string()));
+                }
                 if let (Some(n), Some(View::Channel(g, ch))) = (self.node.clone(), self.view) {
                     if let Some(id) = self.editing {
                         match n.guild_edit(&g, &id, &self.composer) {
@@ -1208,6 +1252,10 @@ impl App {
                 Task::none()
             }
             Msg::Escape => {
+                if self.fun.open.is_some() {
+                    self.fun.open = None;
+                    return iced::widget::operation::focus(COMPOSER);
+                }
                 if let Some(t) = self.screen_escape() {
                     return t;
                 }
@@ -2278,8 +2326,12 @@ impl App {
                 .style(scroll)
                 .into()
         };
+        let panel: Element<_> = self.fun_panel().unwrap_or_else(|| space().into());
+        let strip: Element<_> = self.shortcode_strip().unwrap_or_else(|| space().into());
         container(
             column![
+            panel,
+            strip,
             tray,
             row![
                 tooltip(
@@ -2287,13 +2339,31 @@ impl App {
                     container(text("Enviar arquivo (ou arraste para a janela, ou Ctrl+V)").size(12)).padding([5, 9]).style(toast),
                     tooltip::Position::Top,
                 ),
-                text_input(&placeholder, &self.composer)
-                    .id(COMPOSER)
-                    .on_input_maybe(enabled.then_some(Msg::Composer))
-                    .on_submit(Msg::Send)
-                    .padding([10, 4])
-                    .size(15)
-                    .style(input_bare),
+                {
+                    // Enter envia; Shift+Enter quebra a linha
+                    let mut ed = iced::widget::text_editor(&self.editor)
+                        .id(COMPOSER)
+                        .placeholder(placeholder)
+                        .padding([10, 4])
+                        .size(15)
+                        .height(Length::Shrink)
+                        .max_height(220.0)
+                        .style(style::editor_bare)
+                        .key_binding(|kp| {
+                            use iced::widget::text_editor::Binding;
+                            if let iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter) = kp.key.as_ref()
+                                && matches!(kp.status, iced::widget::text_editor::Status::Focused { .. })
+                            {
+                                return Some(if kp.modifiers.shift() { Binding::Enter } else { Binding::Custom(Msg::Send) });
+                            }
+                            Binding::from_key_press(kp)
+                        });
+                    if enabled {
+                        ed = ed.on_action(Msg::Editor);
+                    }
+                    ed
+                },
+                self.fun_buttons(enabled),
                 button(icon(&ICONS.send, 19.0, if can_send { ACCENT } else { FAINT }))
                     .padding(8)
                     .style(btn_ghost)
@@ -2458,7 +2528,7 @@ impl App {
             && let Some(p) = file_path
             && let Some((h, w, hh)) = self.media.get(p)
         {
-            let img = button(image(h.clone()).width(*w).height(*hh).border_radius(10.0))
+            let img = button(self.chat_image(p, h).width(*w).height(*hh).border_radius(10.0))
                 .padding(0)
                 .style(|_, _| button::Style::default())
                 .on_press(Msg::OpenPath(PathBuf::from(p)));
@@ -2474,7 +2544,17 @@ impl App {
                 img,
                 row![
                     text(format!("{} · {}", file.name, ui::human_size(file.size))).size(12).color(FAINT),
-                    save
+                    save,
+                    if fun_ui::is_gif(&file.name) {
+                        Element::from(
+                            button(row![icon(&ICONS.star, 14.0, MUTED), text("Favoritar").size(12)].spacing(6).align_y(Alignment::Center))
+                                .padding([4, 8])
+                                .style(btn_ghost)
+                                .on_press(Msg::Fun(fun_ui::FMsg::Favorite(p.clone()))),
+                        )
+                    } else {
+                        space().into()
+                    },
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)

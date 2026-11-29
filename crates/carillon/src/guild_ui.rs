@@ -259,6 +259,17 @@ impl App {
                 return Some(open.chain(Task::done(Msg::Composer("oi @".into()))));
             }
             "guild-menu" => self.guild_menu = true,
+            "guild-emoji" => return Some(open.chain(Task::done(Msg::Composer("Bom dia :sun".into()))).chain(Task::done(Msg::Fun(crate::fun_ui::FMsg::Toggle(crate::fun_ui::Tab::Emoji))))),
+            "guild-gif" => return Some(open.chain(Task::done(Msg::Fun(crate::fun_ui::FMsg::Toggle(crate::fun_ui::Tab::Gif))))),
+            // manda CARILLON_TEST_SAY (\n = nova linha) e, se houver, CARILLON_TEST_GIF
+            "guild-say" => {
+                let say = std::env::var("CARILLON_TEST_SAY").unwrap_or_default().replace("\\n", "\n");
+                let mut t = open.chain(Task::done(Msg::Composer(say))).chain(Task::done(Msg::Send));
+                if let Ok(gif) = std::env::var("CARILLON_TEST_GIF") {
+                    t = t.chain(Task::done(Msg::Fun(crate::fun_ui::FMsg::SendFile(gif.into()))));
+                }
+                return Some(t);
+            }
             "guild-add" => self.modal = Some(Modal::Guild(GModal::Add(GuildAdd { name: String::new(), code: String::new(), error: None, joining: false }))),
             "guild-invite" => return Some(Task::batch([open, self.update_guild(GMsg::Invite(g))])),
             "guild-roles" => {

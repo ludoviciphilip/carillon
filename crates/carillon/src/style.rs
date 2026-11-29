@@ -304,11 +304,10 @@ pub fn input(_: &Theme, s: text_input::Status) -> text_input::Style {
 }
 
 /// Entrada sem moldura (dentro do compositor, que já tem a sua).
-pub fn input_bare(_: &Theme, _: text_input::Status) -> text_input::Style {
-    text_input::Style {
+pub fn editor_bare(_: &Theme, _: iced::widget::text_editor::Status) -> iced::widget::text_editor::Style {
+    iced::widget::text_editor::Style {
         background: Background::Color(Color::TRANSPARENT),
         border: Border::default(),
-        icon: MUTED,
         placeholder: FAINT,
         value: TEXT,
         selection: rgba(0xf0a84a, 0.35),
