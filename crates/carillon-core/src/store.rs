@@ -185,9 +185,54 @@ fn msg_from_row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
     })
 }
 
+/// Banco antigo (ou vindo de um backup) ainda em texto puro: cifra no lugar.
+fn encrypt_if_plain(path: &Path, key: &crate::dbkey::Key) -> Result<bool> {
+    let Ok(mut f) = std::fs::File::open(path) else { return Ok(false) };
+    let mut head = [0u8; 16];
+    use std::io::Read;
+    if f.read_exact(&mut head).is_err() || &head != b"SQLite format 3\0" {
+        return Ok(false);
+    }
+    drop(f);
+    let enc = path.with_extension("db-cifrando");
+    let _ = std::fs::remove_file(&enc);
+    {
+        let plain = Connection::open(path).with_context(|| format!("abrindo {}", path.display()))?;
+        let _ = plain.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let p = crate::dbkey::pragma(key);
+        plain.execute("ATTACH DATABASE ?1 AS enc KEY ?2", params![enc.to_string_lossy(), p.as_str()])?;
+        plain.query_row("SELECT sqlcipher_export('enc')", [], |_| Ok(()))?;
+        let uv: i64 = plain.query_row("PRAGMA main.user_version", [], |r| r.get(0))?;
+        plain.execute_batch(&format!("PRAGMA enc.user_version = {uv};"))?;
+        plain.execute("DETACH DATABASE enc", [])?;
+        // confere antes de apagar o original
+        let n_plain: i64 = plain.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+        let c = Connection::open(&enc)?;
+        c.pragma_update(None, "key", p.as_str())?;
+        let n_enc: i64 = c.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+        anyhow::ensure!(n_plain == n_enc, "a cópia cifrada ficou diferente ({n_plain} ≠ {n_enc} tabelas)");
+    }
+    // apaga o texto puro (sobrescreve antes; em SSD não há garantia, mas ajuda)
+    if let Ok(len) = std::fs::metadata(path).map(|m| m.len()) {
+        let _ = std::fs::write(path, vec![0u8; len as usize]);
+    }
+    for ext in ["db-wal", "db-shm"] {
+        let _ = std::fs::remove_file(path.with_extension(ext));
+    }
+    std::fs::rename(&enc, path)?;
+    tracing::info!("banco cifrado (SQLCipher)");
+    Ok(true)
+}
+
 impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
+    /// Abre o banco cifrado com `key` (cifra antes, se ainda for texto puro).
+    pub fn open(path: &Path, key: &crate::dbkey::Key) -> Result<Self> {
+        carillon_sqlcipher::ensure_linked();
+        encrypt_if_plain(path, key).context("cifrando o banco local")?;
         let db = Connection::open(path).with_context(|| format!("abrindo {}", path.display()))?;
+        db.pragma_update(None, "key", crate::dbkey::pragma(key).as_str())?;
+        db.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+            .context("o banco local não abre com esta chave")?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch(crate::guild::SCHEMA)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS revocations (user BLOB PRIMARY KEY, not_before INTEGER NOT NULL);")?;
@@ -462,7 +507,14 @@ impl Store {
     pub fn snapshot(&self, dest: &Path) -> Result<()> {
         let db = self.db.lock().unwrap();
         let _ = std::fs::remove_file(dest);
-        db.execute("VACUUM INTO ?1", [dest.to_string_lossy()])?;
+        // em texto puro: o backup vai para outro aparelho (outra chave) e já é cifrado
+        // inteiro com a senha do backup
+        db.execute("ATTACH DATABASE ?1 AS plain KEY ''", [dest.to_string_lossy()])?;
+        let r = db.query_row("SELECT sqlcipher_export('plain')", [], |_| Ok(()));
+        let uv: i64 = db.query_row("PRAGMA main.user_version", [], |r| r.get(0)).unwrap_or(0);
+        let _ = db.execute_batch(&format!("PRAGMA plain.user_version = {uv};"));
+        db.execute("DETACH DATABASE plain", [])?;
+        r?;
         Ok(())
     }
 

@@ -148,6 +148,9 @@ struct Inner {
     store: Store,
     cfg: Config,
     no_relay: bool,
+    /// Esconder o IP está valendo nesta execução.
+    hide_ip_on: bool,
+    key_store: crate::dbkey::KeyStore,
     nonce: u64,
     account: Mutex<Option<Account>>,
     me: Mutex<(String, Vec<u8>)>,
@@ -201,7 +204,13 @@ impl Node {
         std::fs::create_dir_all(&cfg.data_dir)?;
         backup::apply_pending_import(&cfg.data_dir)?;
         std::fs::create_dir_all(cfg.data_dir.join("media"))?;
-        let store = Store::open(&cfg.data_dir.join("carillon.db"))?;
+        // o chaveiro do sistema só na instalação normal (testes e pastas customizadas: arquivo)
+        let os_keyring = std::env::var_os("CARILLON_DATA_DIR").is_none()
+            && dirs::data_dir().is_some_and(|d| d.join("Carillon") == cfg.data_dir);
+        let (db_key, key_store) = crate::dbkey::load_or_create(&cfg.data_dir, os_keyring).await?;
+        let store = Store::open(&cfg.data_dir.join("carillon.db"), &db_key)?;
+        drop(db_key);
+        info!(chave = key_store.label(), "banco local cifrado");
         let key = load_or_create_key(&cfg.data_dir.join("identity.key"))?;
         let account = Account::load(&cfg.data_dir.join("account.bin"), &key.public())?;
         let no_relay = cfg
@@ -216,15 +225,30 @@ impl Node {
             .map(u16::from_be_bytes);
         let mut candidates: Vec<u16> = saved_port.into_iter().collect();
         candidates.extend((0..4).map(|_| rand::random_range(30000..60000)));
+        // esconder o IP: sem transporte direto, tudo passa pelo relay (amigos e membros das
+        // guildas só veem o relay). Não combina com o modo sem relay.
+        let hide_ip = !no_relay
+            && std::env::var("CARILLON_HIDE_IP")
+                .ok()
+                .map(|v| v == "1")
+                .unwrap_or_else(|| store.kv_get("hide_ip").ok().flatten().is_some_and(|v| v == [1]));
+        // UPnP/NAT-PMP pede ao roteador para abrir a porta: só se a pessoa ligar
+        let upnp = store.kv_get("upnp").ok().flatten().is_some_and(|v| v == [1]);
         let builder = |no_relay: bool| {
-            if no_relay {
+            let b = if no_relay {
                 Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled)
             } else {
                 Endpoint::builder(presets::N0)
-            }
+            };
+            b.portmapper_config(if upnp { iroh::endpoint::PortmapperConfig::default() } else { iroh::endpoint::PortmapperConfig::Disabled })
         };
+        info!(no_relay, hide_ip, upnp, "rede");
         let device_key = key.clone();
         let mut bound = None;
+        if hide_ip {
+            candidates.clear();
+            bound = Some(builder(false).secret_key(key.clone()).alpns(vec![ALPN.to_vec()]).clear_ip_transports().bind().await?);
+        }
         for port in candidates {
             let b = builder(no_relay)
                 .secret_key(key.clone())
@@ -269,6 +293,8 @@ impl Node {
                 store,
                 cfg,
                 no_relay,
+                hide_ip_on: hide_ip,
+                key_store,
                 nonce: rand::random(),
                 account: Mutex::new(account),
                 me: Mutex::new((nick, avatar)),
@@ -464,6 +490,14 @@ impl Node {
         Some((p.is_ip(), p.rtt()))
     }
 
+    /// IPs (caminhos diretos) que conheço de um contato. Para testes e diagnóstico.
+    pub fn remote_ips(&self, user: &UserId) -> Vec<String> {
+        self.sessions_of(user)
+            .into_iter()
+            .flat_map(|s| s.conn.paths().iter().filter(|p| p.is_ip()).map(|p| format!("{:?}", p.remote_addr())).collect::<Vec<_>>())
+            .collect()
+    }
+
     pub fn is_transferring(&self, id: &MsgId) -> bool {
         self.inner.transfers.lock().unwrap().contains(id)
     }
@@ -524,6 +558,34 @@ impl Node {
 
     pub fn set_no_relay(&self, v: bool) -> Result<()> {
         self.inner.store.kv_set("no_relay", &[v as u8])
+    }
+
+    /// Esconder o IP está ativo agora (o salvo pode ser outro até reiniciar).
+    pub fn hide_ip_active(&self) -> bool {
+        self.inner.hide_ip_on
+    }
+
+    /// Onde está a chave do banco local cifrado.
+    pub fn db_key_store(&self) -> crate::dbkey::KeyStore {
+        self.inner.key_store
+    }
+
+    /// Esconder o IP (tudo pelo relay). Vale depois de reiniciar.
+    pub fn hide_ip(&self) -> bool {
+        self.inner.store.kv_get("hide_ip").ok().flatten().is_some_and(|v| v == [1])
+    }
+
+    pub fn set_hide_ip(&self, v: bool) -> Result<()> {
+        self.inner.store.kv_set("hide_ip", &[v as u8])
+    }
+
+    /// Pedir ao roteador para abrir a porta (UPnP/NAT-PMP/PCP). Vale depois de reiniciar.
+    pub fn upnp(&self) -> bool {
+        self.inner.store.kv_get("upnp").ok().flatten().is_some_and(|v| v == [1])
+    }
+
+    pub fn set_upnp(&self, v: bool) -> Result<()> {
+        self.inner.store.kv_set("upnp", &[v as u8])
     }
 
     /// Devolve a frase para mostrar na tela.

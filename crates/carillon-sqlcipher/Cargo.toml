@@ -1,0 +1,12 @@
+[package]
+name = "carillon-sqlcipher"
+description = "SQLCipher (libtomcrypt, sem OpenSSL) compilado como libsqlcipher estática para o rusqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+links = "carillon_sqlcipher"
+build = "build.rs"
+
+[build-dependencies]
+cc = "1"
+sqlcipher-src = "=420.0.0"

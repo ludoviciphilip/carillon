@@ -1,7 +1,16 @@
 //! Núcleo do Carillon: rede P2P (iroh), identidade, armazenamento e protocolo.
 
+// linka o SQLCipher (libtomcrypt) que o rusqlite usa
+use carillon_sqlcipher as _;
+
+// o gerador aleatório do libtomcrypt (dentro do SQLCipher) usa CryptGenRandom
+#[cfg(windows)]
+#[link(name = "advapi32")]
+unsafe extern "system" {}
+
 pub mod backup;
 pub mod code;
+pub mod dbkey;
 pub mod guild;
 pub mod identity;
 pub mod node;

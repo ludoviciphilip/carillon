@@ -144,6 +144,8 @@ struct Draft {
     avatar: Option<Vec<u8>>,
     avatar_handle: Option<image::Handle>,
     no_relay: bool,
+    hide_ip: bool,
+    upnp: bool,
     error: Option<String>,
     voice_in: String,
     voice_out: String,
@@ -221,6 +223,8 @@ enum Msg {
     CloseModal,
     DraftNick(String),
     DraftRelay(bool),
+    DraftHideIp(bool),
+    DraftUpnp(bool),
     PickAvatar,
     AvatarPicked(Option<PathBuf>),
     AvatarMade(Result<Vec<u8>, String>),
@@ -788,6 +792,8 @@ impl App {
             avatar: None,
             avatar_handle: self.me_avatar.clone(),
             no_relay: self.node.as_ref().is_some_and(|n| n.no_relay()),
+            hide_ip: self.node.as_ref().is_some_and(|n| n.hide_ip()),
+            upnp: self.node.as_ref().is_some_and(|n| n.upnp()),
             error: None,
             autostart: autostart::enabled(),
             close_action: match self.node.as_ref().and_then(|n| n.setting("close.action")).as_deref() {
@@ -1533,6 +1539,24 @@ impl App {
             Msg::DraftRelay(v) => {
                 if let Some(Modal::Settings(d)) = &mut self.modal {
                     d.no_relay = v;
+                    if v {
+                        d.hide_ip = false;
+                    }
+                }
+                Task::none()
+            }
+            Msg::DraftHideIp(v) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.hide_ip = v;
+                    if v {
+                        d.no_relay = false;
+                    }
+                }
+                Task::none()
+            }
+            Msg::DraftUpnp(v) => {
+                if let Some(Modal::Settings(d)) = &mut self.modal {
+                    d.upnp = v;
                 }
                 Task::none()
             }
@@ -1715,9 +1739,11 @@ impl App {
                 if let Some(e) = &self.vc.engine {
                     e.set_capture(carillon_voice::CaptureOpts { noise_suppression: d.noise, echo_cancel: d.echo, ..Default::default() });
                 }
-                let relay_changed = d.no_relay != n.no_relay();
+                let relay_changed = d.no_relay != n.no_relay() || d.hide_ip != n.hide_ip() || d.upnp != n.upnp();
                 if relay_changed {
                     let _ = n.set_no_relay(d.no_relay);
+                    let _ = n.set_hide_ip(d.hide_ip);
+                    let _ = n.set_upnp(d.upnp);
                 }
                 self.modal = None;
                 self.reload_friends();
@@ -2976,6 +3002,48 @@ impl App {
                 .spacing(16)
                 .align_y(Alignment::Center),
             );
+            col = col.push(
+                row![
+                    column![
+                        text("Esconder meu IP").size(15).font(SEMIBOLD),
+                        text("Tudo passa pelo relay: amigos e membros das guildas não veem seu IP, só o relay (que não lê nada, é tudo cifrado). Um pouco mais de atraso na voz. Vale depois de reiniciar o app.")
+                            .size(12)
+                            .color(MUTED),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    toggler(d.hide_ip).on_toggle(Msg::DraftHideIp).size(22),
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center),
+            );
+            col = col.push(
+                row![
+                    column![
+                        text("Abrir porta no roteador (UPnP)").size(15).font(SEMIBOLD),
+                        text("Pede ao roteador para abrir a porta do Carillon. Ajuda a conectar direto, mas deixa a porta aberta para a internet enquanto o app roda. Vale depois de reiniciar o app.")
+                            .size(12)
+                            .color(MUTED),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    toggler(d.upnp && !d.hide_ip).on_toggle_maybe((!d.hide_ip).then_some(Msg::DraftUpnp)).size(22),
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center),
+            );
+            if let Some(n) = &self.node {
+                col = col.push(
+                    row![
+                        icon(&ICONS.shield, 14.0, MUTED),
+                        text(format!("Mensagens guardadas cifradas neste aparelho (SQLCipher); chave {}.", n.db_key_store().label()))
+                            .size(12)
+                            .color(MUTED),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
             col = col.push(container(space().height(1)).width(Length::Fill).style(bg(LINE)));
             col = col.push(
                 column![

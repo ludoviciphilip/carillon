@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
 members = ["crates/carillon-probe", "crates/carillon-core", "crates/carillon-voice",
-    "crates/carillon-screen", "crates/carillon-watch", "crates/carillon-phone", "crates/carillon"]
+    "crates/carillon-screen", "crates/carillon-watch", "crates/carillon-phone", "crates/carillon-sqlcipher", "crates/carillon"]
 
 [workspace.package]
-version = "0.12.2"
+version = "0.13.0"
 edition = "2024"
 license = "MIT"
 

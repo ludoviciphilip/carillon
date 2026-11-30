@@ -268,7 +268,15 @@ async fn migra_amizade_da_fase_1() {
     drop(a);
     // "volta no tempo": no banco da Ana, o Bruno vira só um aparelho
     {
-        let db = rusqlite::Connection::open(dir.path().join("Ana/carillon.db")).unwrap();
+        // o banco é cifrado: sem a chave nem abre
+        let path = dir.path().join("Ana/carillon.db");
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.starts_with(b"SQLite format 3"), "o banco tem que estar cifrado");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        assert!(db.query_row("SELECT count(*) FROM friends", [], |r| r.get::<_, i64>(0)).is_err(), "sem chave não lê");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let (k, _) = carillon_core::dbkey::load_or_create(&dir.path().join("Ana"), false).await.unwrap();
+        db.pragma_update(None, "key", carillon_core::dbkey::pragma(&k).as_str()).unwrap();
         let (d, u) = (dev_b.as_bytes().to_vec(), idb.as_bytes().to_vec());
         db.execute("UPDATE friends SET id = ?1 WHERE id = ?2", (&d, &u)).unwrap();
         db.execute("UPDATE messages SET peer = ?1 WHERE peer = ?2", (&d, &u)).unwrap();

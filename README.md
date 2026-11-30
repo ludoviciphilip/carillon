@@ -263,13 +263,34 @@ atualizam (`CARILLON_UPDATE_URL` liga para testes, `file://` aceito).
 Publicar: `bash scripts/release.sh <versão> notas.txt` (a chave privada fica em
 `~/.config/carillon/release.key`, fora do repositório).
 
+## Segurança e privacidade
+
+- **Em trânsito**: tudo (mensagens, arquivos, voz, tela) vai por QUIC/TLS 1.3 entre os
+  aparelhos, autenticado pelas chaves Ed25519 de cada um. O relay só repassa bytes cifrados.
+- **No disco**: o banco local é cifrado com **SQLCipher** (AES-256, compilado com
+  libtomcrypt, sem OpenSSL). A chave é aleatória e fica protegida pelo **DPAPI** no
+  Windows ou no **chaveiro do sistema** (Secret Service) no Linux; sem chaveiro, num
+  arquivo `db.key` só do seu usuário. Bancos antigos são cifrados sozinhos na primeira
+  abertura. O backup `.carillon` leva o banco aberto, mas cifrado inteiro com a sua senha.
+- **IP**: amigos e membros das guildas veem o seu IP quando conectam direto (é como o
+  P2P funciona). **Esconder meu IP** (Configurações) desliga os caminhos diretos: tudo
+  passa pelo relay, e os outros só veem o relay.
+- **Portas**: uma porta UDP só, sem abrir nada no firewall (furo de NAT). O pedido de
+  porta ao roteador (UPnP/NAT-PMP/PCP) vem **desligado**; dá para ligar nas Configurações.
+
+| Modo | Quem vê seu IP | Atraso |
+|---|---|---|
+| padrão | amigos/membros conectados direto; o relay, se precisar dele | menor |
+| esconder meu IP | só o relay | +20–80 ms |
+| sem relay | só os amigos (e nada passa por terceiros) | menor, mas conecta menos |
+
 ## Fase 1: amigos, mensagens e arquivos
 
 - Amizade por código `CAR…` (aparelho + conta + endereços + apelido). Pedido → aceitar/recusar.
   Se os dois se adicionam, vira amizade direto.
 - Uma conexão QUIC por amigo; presença online/offline, "digitando…", caminho
   (P2P direto ou relay) e latência no topo da conversa.
-- Mensagens guardadas só nos dois PCs (SQLite). Quem está offline recebe quando
+- Mensagens guardadas só nos dois PCs (SQLite cifrado com SQLCipher). Quem está offline recebe quando
   voltar (fila com confirmação de entrega ✓✓). Apagar mensagem apaga dos dois lados.
 - Arquivos vão direto de um PC para o outro (hash BLAKE3 conferido). Imagens até
   12 MB aparecem no chat; o resto tem botão Baixar (vai para `Downloads/Carillon`).
