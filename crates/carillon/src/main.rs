@@ -40,6 +40,8 @@ use ui::{BOLD, ICONS, MEDIUM, SEMIBOLD, avatar, avatar_presence, icon};
 const COMPOSER: &str = "composer";
 const ADD_INPUT: &str = "add-friend";
 const MSG_LOG: &str = "msg-log";
+/// Mensagens carregadas ao abrir uma conversa (e a cada vez que se chega no topo).
+pub(crate) const MSG_PAGE: usize = 60;
 pub(crate) const DEFAULT_DEV: &str = "Padrão do sistema";
 
 pub fn main() -> iced::Result {
@@ -198,6 +200,7 @@ enum Msg {
     Editor(iced::widget::text_editor::Action),
     Fun(fun_ui::FMsg),
     ThumbReady(String, bool),
+    LogScrolled(iced::widget::scrollable::Viewport),
     Send,
     Attach,
     Picked(Vec<PathBuf>),
@@ -365,6 +368,10 @@ struct App {
     editor_text: String,
     /// Imagens do chat esperando miniatura.
     thumb_queue: Vec<String>,
+    /// Quantas mensagens da conversa aberta estão carregadas (cresce ao rolar para cima).
+    msg_limit: usize,
+    /// Tem mais mensagens antigas para carregar?
+    msg_more: bool,
     fun: fun_ui::FunUi,
     messages: Vec<Message>,
     media: HashMap<String, (image::Handle, f32, f32)>,
@@ -608,8 +615,11 @@ impl App {
             return self.reload_gmessages();
         }
         let (Some(n), Some(View::Dm(peer))) = (&self.node, self.view) else { return };
-        self.messages = n.messages(&peer, 400);
+        self.messages = n.messages(&peer, self.msg_limit.max(MSG_PAGE));
+        self.msg_more = self.messages.len() >= self.msg_limit.max(MSG_PAGE);
         let paths: Vec<String> = self.messages.iter().filter(|m| m.file.as_ref().is_some_and(|f| is_image(&f.name))).filter_map(|m| m.file_path.clone()).collect();
+        // imagens de outras conversas saem da memória
+        self.media.retain(|k, _| paths.contains(k));
         for p in &paths {
             if !self.media.contains_key(p)
                 && let Ok((w, h)) = ::image::image_dimensions(p)
@@ -685,6 +695,9 @@ impl App {
 
     fn open_view(&mut self, v: View) -> Task<Msg> {
         self.sc.show_room = false;
+        if self.view != Some(v) {
+            self.msg_limit = MSG_PAGE;
+        }
         // a atividade aberta continua no topo; expandida, recolhe para mostrar o que foi aberto
         self.pt.expanded = false;
         if self.view != Some(v) {
@@ -819,6 +832,15 @@ impl App {
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Fun(m) => self.update_fun(m),
+            Msg::LogScrolled(v) => {
+                // a lista é ancorada embaixo: o "invertido" é a distância até o topo
+                if self.msg_more && v.absolute_offset_reversed().y < 400.0 {
+                    self.msg_limit += MSG_PAGE;
+                    self.reload_messages();
+                    tracing::info!("mensagens: carregou mais (limite {})", self.msg_limit);
+                }
+                Task::none()
+            }
             Msg::ThumbReady(p, ok) => {
                 let Some(n) = &self.node else { return Task::none() };
                 let t = thumbs::path_for(n.data_dir(), std::path::Path::new(&p));
@@ -2422,6 +2444,7 @@ impl App {
         let log = scrollable(container(col).padding(iced::Padding { top: 8.0, bottom: 18.0, left: 0.0, right: 0.0 }))
             .id(MSG_LOG)
             .anchor_bottom()
+            .on_scroll(Msg::LogScrolled)
             .style(scroll)
             .height(Length::Fill);
 

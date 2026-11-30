@@ -209,13 +209,17 @@ impl App {
 
     pub(crate) fn reload_gmessages(&mut self) {
         let (Some(n), Some(View::Channel(g, ch))) = (&self.node, self.view) else { return };
-        self.gmessages = n.guild_messages(&g, &ch, 400).into_iter().filter(|m| !m.deleted).collect();
+        let limit = self.msg_limit.max(crate::MSG_PAGE);
+        let all = n.guild_messages(&g, &ch, limit);
+        self.msg_more = all.len() >= limit;
+        self.gmessages = all.into_iter().filter(|m| !m.deleted).collect();
         let paths: Vec<String> = self
             .gmessages
             .iter()
             .filter(|m| m.file.as_ref().is_some_and(|f| is_image(&f.name)))
             .filter_map(|m| m.file_path.clone())
             .collect();
+        self.media.retain(|k, _| paths.contains(k));
         for p in paths {
             if !self.media.contains_key(&p)
                 && let Ok((w, h)) = ::image::image_dimensions(&p)
@@ -261,6 +265,16 @@ impl App {
                 return Some(open.chain(Task::done(Msg::Composer("oi @".into()))));
             }
             "guild-menu" => self.guild_menu = true,
+            // rola até o topo algumas vezes (teste de carregar mais mensagens)
+            "guild-top" => {
+                let mut t = open;
+                for _ in 0..4 {
+                    t = t
+                        .chain(Task::future(tokio::time::sleep(std::time::Duration::from_millis(1500))).discard())
+                        .chain(operation::snap_to(MSG_LOG, iced::widget::scrollable::RelativeOffset::END));
+                }
+                return Some(t);
+            }
             "guild-emoji" => return Some(open.chain(Task::done(Msg::Composer("Bom dia :sun".into()))).chain(Task::done(Msg::Fun(crate::fun_ui::FMsg::Toggle(crate::fun_ui::Tab::Emoji))))),
             "guild-gif" => return Some(open.chain(Task::done(Msg::Fun(crate::fun_ui::FMsg::Toggle(crate::fun_ui::Tab::Gif))))),
             // manda CARILLON_TEST_SAY (\n = nova linha) e, se houver, CARILLON_TEST_GIF
@@ -984,6 +998,7 @@ impl App {
         let log = scrollable(container(col).padding(iced::Padding { top: 8.0, bottom: 18.0, left: 0.0, right: 0.0 }))
             .id(MSG_LOG)
             .anchor_bottom()
+            .on_scroll(Msg::LogScrolled)
             .style(scroll)
             .height(Length::Fill);
 
