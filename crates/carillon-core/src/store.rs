@@ -93,6 +93,8 @@ pub struct Message {
     pub file_path: Option<String>,
     pub status: MsgStatus,
     pub deleted: bool,
+    /// Resposta a outra mensagem da conversa.
+    pub reply: Option<MsgId>,
 }
 
 pub struct Store {
@@ -167,7 +169,7 @@ fn friend_from_row(r: &rusqlite::Row) -> rusqlite::Result<Friend> {
 }
 
 const FRIEND_COLS: &str = "id, nick, avatar, state, code, added, last_seen, unread, last_activity";
-const MSG_COLS: &str = "id, peer, outgoing, ts, body, file, file_path, status, deleted";
+const MSG_COLS: &str = "id, peer, outgoing, ts, body, file, file_path, status, deleted, reply";
 
 fn msg_from_row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
     let id: Vec<u8> = r.get(0)?;
@@ -182,6 +184,7 @@ fn msg_from_row(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         file_path: r.get(6)?,
         status: if r.get::<_, i64>(7)? >= 2 { MsgStatus::Delivered } else { MsgStatus::Pending },
         deleted: r.get::<_, i64>(8)? != 0,
+        reply: r.get::<_, Option<Vec<u8>>>(9)?.and_then(|v| v.try_into().ok()),
     })
 }
 
@@ -238,6 +241,7 @@ impl Store {
         db.execute_batch("CREATE TABLE IF NOT EXISTS revocations (user BLOB PRIMARY KEY, not_before INTEGER NOT NULL);")?;
         // colunas novas em bancos antigos
         let _ = db.execute("ALTER TABLE friends ADD COLUMN not_before INTEGER NOT NULL DEFAULT 0", []);
+        let _ = db.execute("ALTER TABLE messages ADD COLUMN reply BLOB", []);
         // amizades da fase 1 (chave = aparelho): vira um aparelho sem conta
         // conhecida; a conta é descoberta no próximo Hello e migrada.
         db.execute(
@@ -548,13 +552,23 @@ impl Store {
         Ok(())
     }
 
+    /// Marca a mensagem `id` (de `peer`) como resposta a `reply`.
+    pub fn set_reply(&self, id: &MsgId, peer: &EndpointId, reply: &MsgId) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        let n = db.execute(
+            "UPDATE messages SET reply = ?3 WHERE id = ?1 AND peer = ?2 AND reply IS NULL",
+            params![id.as_slice(), peer.as_bytes().as_slice(), reply.as_slice()],
+        )?;
+        Ok(n > 0)
+    }
+
     /// Insere; `false` se a mensagem já existia (duplicata).
     pub fn insert_message(&self, m: &Message) -> Result<bool> {
         let db = self.db.lock().unwrap();
         let file = m.file.as_ref().map(postcard::to_stdvec).transpose()?;
         let n = db.execute(
-            "INSERT OR IGNORE INTO messages (id, peer, outgoing, ts, body, file, file_path, status, deleted, seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages))",
+            "INSERT OR IGNORE INTO messages (id, peer, outgoing, ts, body, file, file_path, status, deleted, reply, seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages))",
             params![
                 m.id.as_slice(),
                 m.peer.as_bytes().as_slice(),
@@ -564,7 +578,8 @@ impl Store {
                 file,
                 m.file_path,
                 if m.status == MsgStatus::Delivered { 2 } else { 0 },
-                m.deleted as i64
+                m.deleted as i64,
+                m.reply.as_ref().map(|r| r.as_slice())
             ],
         )?;
         if n > 0 {

@@ -100,6 +100,8 @@ pub enum Event {
     GuildTyping { guild: crate::guild::GuildId, channel: crate::guild::ChannelId, user: UserId },
     /// Resultado de `join_guild`: (guilda, nome) ou motivo.
     Joined(Result<(crate::guild::GuildId, String), String>),
+    /// Chegou a prévia de uma guilda (ver `Node::guild_preview`).
+    GuildPreview(crate::guild::GuildId),
     /// Saí da guilda (expulso, banido, dissolvida; `reason` vazio = saí eu).
     GuildGone { id: crate::guild::GuildId, name: String, reason: String },
     /// Alguém entrou/saiu de sala de voz, mudo, chamada tocando...
@@ -135,6 +137,8 @@ struct Inner {
     key: SecretKey,
     guilds: Mutex<HashMap<crate::guild::GuildId, Arc<crate::guild::GuildState>>>,
     joins: Mutex<HashMap<crate::guild::GuildId, node_guild::PendingJoin>>,
+    /// Prévias de convites vistos no chat (cartão com ícone, descrição, botão Entrar).
+    previews: Mutex<HashMap<crate::guild::GuildId, node_guild::PreviewJob>>,
     /// Aparelhos de fora que apresentaram convite válido.
     guests: Mutex<HashMap<DeviceId, HashSet<crate::guild::GuildId>>>,
     gtyping_sent: Mutex<HashMap<(crate::guild::GuildId, crate::guild::ChannelId), Instant>>,
@@ -282,6 +286,7 @@ impl Node {
                 key: device_key,
                 guilds: Default::default(),
                 joins: Default::default(),
+                previews: Default::default(),
                 guests: Default::default(),
                 gtyping_sent: Default::default(),
                 voice_me: Default::default(),
@@ -679,16 +684,25 @@ impl Node {
         if body.is_empty() {
             bail!("mensagem vazia");
         }
-        self.send(peer, body.to_string(), None, None)
+        self.send(peer, body.to_string(), None, None, None)
+    }
+
+    /// Responde a uma mensagem da conversa.
+    pub fn send_reply(&self, peer: &UserId, body: &str, reply: MsgId) -> Result<MsgId> {
+        let body = body.trim();
+        if body.is_empty() {
+            bail!("mensagem vazia");
+        }
+        self.send(peer, body.to_string(), None, None, Some(reply))
     }
 
     /// Calcula o hash (pode demorar em arquivos grandes) e envia a oferta.
     pub async fn send_file(&self, peer: &UserId, path: PathBuf, caption: &str) -> Result<MsgId> {
         let meta = file_meta(path.clone()).await?;
-        self.send(peer, caption.trim().to_string(), Some(meta), Some(path.to_string_lossy().into_owned()))
+        self.send(peer, caption.trim().to_string(), Some(meta), Some(path.to_string_lossy().into_owned()), None)
     }
 
-    fn send(&self, peer: &UserId, body: String, file: Option<FileMeta>, file_path: Option<String>) -> Result<MsgId> {
+    fn send(&self, peer: &UserId, body: String, file: Option<FileMeta>, file_path: Option<String>, reply: Option<MsgId>) -> Result<MsgId> {
         let f = self.friend(peer).ok_or_else(|| anyhow!("contato desconhecido"))?;
         if f.state != FriendState::Friend {
             bail!("vocês ainda não são amigos");
@@ -703,6 +717,7 @@ impl Node {
             file_path,
             status: MsgStatus::Pending,
             deleted: false,
+            reply,
         };
         let st = &self.inner.store;
         st.insert_message(&m)?;
@@ -716,6 +731,9 @@ impl Node {
         }
         for s in sessions {
             let _ = s.tx.send(Wire::Dm { id: m.id, ts: m.ts, body: m.body.clone(), file: m.file.clone() });
+            if let Some(r) = m.reply {
+                let _ = s.tx.send(Wire::DmReply { id: m.id, reply: r });
+            }
         }
         Ok(m.id)
     }
@@ -1214,6 +1232,9 @@ impl Node {
                 Wire::Dm { id: m.id, ts: m.ts, body: m.body, file: m.file }
             };
             let _ = s.tx.send(w);
+            if let (false, Some(r)) = (m.deleted, m.reply) {
+                let _ = s.tx.send(Wire::DmReply { id: m.id, reply: r });
+            }
         }
     }
 
@@ -1311,6 +1332,7 @@ impl Node {
                     file_path: None,
                     status: MsgStatus::Delivered,
                     deleted: false,
+                    reply: None,
                 };
                 if st.insert_message(&m).unwrap_or(false) {
                     let _ = st.add_unread(&peer);
@@ -1321,6 +1343,11 @@ impl Node {
                     }
                 }
                 let _ = s.tx.send(Wire::Ack { id });
+            }
+            Wire::DmReply { id, reply } => {
+                if state == Some(FriendState::Friend) && st.set_reply(&id, &peer, &reply).unwrap_or(false) {
+                    self.emit(Event::Message { peer, id, new: false });
+                }
             }
             Wire::Ack { id } => {
                 if let Some(m) = self.message(&id)
@@ -1393,6 +1420,7 @@ impl Node {
                         file_path: None,
                         status: MsgStatus::Delivered,
                         deleted: it.deleted,
+                        reply: None,
                     };
                     if st.insert_message(&m).unwrap_or(false) {
                         count += 1;
@@ -1411,6 +1439,8 @@ impl Node {
             | Wire::GuildEvents { .. }
             | Wire::JoinRequest { .. }
             | Wire::JoinReply { .. }
+            | Wire::GuildPreviewReq { .. }
+            | Wire::GuildPreview { .. }
             | Wire::GuildTyping { .. }) => self.handle_guild(w, s),
             w @ (Wire::Voice(_) | Wire::CallDecline { .. }) => self.handle_voice(w, s),
             w @ (Wire::ScreenLive { .. }

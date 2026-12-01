@@ -1,0 +1,385 @@
+//! Extras das mensagens: responder, selecionar trechos e cartão de convite de guilda.
+
+use std::collections::HashMap;
+
+use carillon_core::code::GuildInvite;
+use carillon_core::guild::GuildId;
+use carillon_core::proto::GuildPreview;
+use carillon_core::MsgId;
+use iced::widget::{button, column, container, image, row, space, text, text_editor, tooltip};
+use iced::{Alignment, Color, Element, Length, Task};
+
+use crate::style::*;
+use crate::ui::{self, ICONS, icon};
+use crate::{App, Msg, View};
+
+/// Estado dos extras (fica no `App`).
+#[derive(Default)]
+pub struct MsgExtras {
+    /// Respondendo a esta mensagem (barra acima da caixa de texto).
+    pub replying: Option<MsgId>,
+    /// Mensagem com o texto em modo de seleção (iced não seleciona texto comum).
+    pub selecting: Option<(MsgId, text_editor::Content)>,
+    /// Prévias de convites vistos nas mensagens abertas.
+    pub invites: HashMap<GuildId, (GuildPreview, Option<image::Handle>)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum XMsg {
+    Reply(Option<MsgId>),
+    Select(Option<MsgId>),
+    SelectAction(text_editor::Action),
+    CopySelection,
+    Join(String),
+    OpenGuild(GuildId),
+    Test(String),
+}
+
+/// Códigos `SRV…` válidos no texto (na ordem, sem repetir guilda).
+pub fn invite_codes(body: &str) -> Vec<(String, GuildInvite)> {
+    let mut out: Vec<(String, GuildInvite)> = Vec::new();
+    for tok in body.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | '"' | '\'' | ',')) {
+        let tok = tok.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+        if tok.len() < 20 || !tok.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("SRV")) {
+            continue;
+        }
+        if let Ok(inv) = GuildInvite::decode(tok)
+            && !out.iter().any(|(_, i)| i.guild == inv.guild)
+        {
+            out.push((tok.to_string(), inv));
+        }
+    }
+    out
+}
+
+/// Texto sem os códigos de convite que viram cartão (o código inteiro tem 10+ linhas).
+pub fn without_invites(body: &str) -> Option<String> {
+    let codes = invite_codes(body);
+    if codes.is_empty() {
+        return None;
+    }
+    let mut s = body.to_string();
+    for (c, _) in codes {
+        s = s.replace(&c, "");
+    }
+    // tira o espaço/pontuação que sobrou no fim ("…pra gente: ")
+    let s = s.lines().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n");
+    Some(s.trim().trim_end_matches([':', '-', '—']).trim_end().to_string())
+}
+
+/// Trecho de uma linha para citações.
+pub fn snippet(body: &str, max: usize) -> String {
+    let one: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > max { format!("{}…", one.chars().take(max).collect::<String>()) } else { one }
+}
+
+impl App {
+    pub(crate) fn update_extras(&mut self, m: XMsg) -> Task<Msg> {
+        match m {
+            XMsg::Reply(id) => {
+                self.x.replying = id;
+                self.x.selecting = None;
+                if id.is_some() {
+                    self.editing = None;
+                    return iced::widget::operation::focus(crate::COMPOSER);
+                }
+            }
+            XMsg::Select(id) => {
+                self.x.selecting = id.and_then(|id| {
+                    let body = self.message_body(&id)?;
+                    Some((id, text_editor::Content::with_text(&body)))
+                });
+            }
+            XMsg::SelectAction(a) => {
+                // só seleção/navegação: o texto não pode ser editado
+                if let Some((_, c)) = &mut self.x.selecting
+                    && !a.is_edit()
+                {
+                    c.perform(a);
+                }
+            }
+            XMsg::CopySelection => {
+                if let Some((id, c)) = &self.x.selecting {
+                    let t = c.selection().or_else(|| self.message_body(id)).unwrap_or_default();
+                    self.toast("Copiado");
+                    return iced::clipboard::write(t);
+                }
+            }
+            XMsg::Join(code) => {
+                let Some(n) = &self.node else { return Task::none() };
+                match n.join_guild(&code) {
+                    Ok(name) => {
+                        tracing::info!(%name, "entrando na guilda pelo cartão do convite");
+                        self.toast(format!("Entrando em {name}…"));
+                    }
+                    Err(e) => {
+                        tracing::info!("cartão do convite: {e:#}");
+                        self.toast(format!("{e:#}"));
+                    }
+                }
+            }
+            XMsg::Test(v) => return self.extras_test(&v),
+            XMsg::OpenGuild(g) => {
+                if let Some(ch) = self.first_channel(&g) {
+                    return self.open_view(View::Channel(g, ch));
+                }
+            }
+        }
+        Task::none()
+    }
+
+    /// Visões de teste `…-reply` (responde à última mensagem de outra pessoa com
+    /// `CARILLON_TEST_SAY`) e `…-select` (abre a seleção nela).
+    pub(crate) fn extras_test(&mut self, v: &str) -> Task<Msg> {
+        let me = self.node.as_ref().and_then(|n| n.user_id());
+        let last = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| !m.outgoing && !m.body.is_empty())
+            .map(|m| m.id)
+            .or_else(|| self.gmessages.iter().rev().find(|m| Some(m.author) != me && !m.body.is_empty()).map(|m| m.id));
+        if v.ends_with("-join") {
+            let code = self.messages.iter().find_map(|m| invite_codes(&m.body).into_iter().next().map(|c| c.0));
+            return code.map(|c| Task::done(Msg::X(XMsg::Join(c)))).unwrap_or_else(Task::none);
+        }
+        let Some(id) = last else { return Task::none() };
+        if v.ends_with("-reply") {
+            let say = std::env::var("CARILLON_TEST_SAY").unwrap_or_else(|_| "Bora!".into());
+            return Task::done(Msg::X(XMsg::Reply(Some(id)))).chain(Task::done(Msg::Composer(say))).chain(if v.ends_with("send-reply") { Task::done(Msg::Send) } else { Task::none() });
+        }
+        if v.ends_with("-select") {
+            let any = self.messages.iter().rev().find(|m| !m.body.is_empty()).map(|m| m.id).or_else(|| self.gmessages.iter().rev().find(|m| !m.body.is_empty()).map(|m| m.id));
+            return Task::done(Msg::X(XMsg::Select(any.or(Some(id)))));
+        }
+        Task::none()
+    }
+
+    /// Texto de uma mensagem da conversa aberta.
+    fn message_body(&self, id: &MsgId) -> Option<String> {
+        self.messages
+            .iter()
+            .find(|m| m.id == *id)
+            .map(|m| m.body.clone())
+            .or_else(|| self.gmessages.iter().find(|m| m.id == *id).map(|m| m.body.clone()))
+    }
+
+    /// Quem escreveu e o trecho da mensagem `id` da conversa aberta.
+    pub(crate) fn quote_of(&self, id: &MsgId) -> Option<(String, String)> {
+        if let Some(m) = self.messages.iter().find(|m| m.id == *id) {
+            let nick = if m.outgoing {
+                self.me_nick.clone()
+            } else {
+                self.friend(&m.peer).map(|f| f.nick.clone()).unwrap_or_default()
+            };
+            let body = if m.deleted {
+                "mensagem apagada".into()
+            } else if m.body.is_empty() {
+                m.file.as_ref().map(|f| format!("📎 {}", f.name)).unwrap_or_default()
+            } else {
+                snippet(&m.body, 90)
+            };
+            return Some((nick, body));
+        }
+        let m = self.gmessages.iter().find(|m| m.id == *id)?;
+        let View::Channel(g, _) = self.view? else { return None };
+        let s = self.node.as_ref()?.guild(&g)?;
+        let body = if m.body.is_empty() {
+            m.file.as_ref().map(|f| format!("📎 {}", f.name)).unwrap_or_default()
+        } else {
+            snippet(&m.body, 90)
+        };
+        Some((s.name_of(&m.author), body))
+    }
+
+    /// Linha "↪ fulano: trecho" acima de uma resposta.
+    pub(crate) fn reply_quote(&self, reply: &MsgId, color: Color) -> Element<'_, Msg> {
+        let (nick, body) = self.quote_of(reply).unwrap_or_else(|| (String::new(), "mensagem anterior".into()));
+        row![
+            icon(&ICONS.reply, 13.0, FAINT),
+            text(nick).size(13).font(ui::SEMIBOLD).color(color).wrapping(text::Wrapping::None),
+            container(text(body).size(13).color(MUTED).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    /// Barra "Respondendo a fulano" em cima da caixa de texto.
+    pub(crate) fn reply_bar(&self) -> Option<Element<'_, Msg>> {
+        let id = self.x.replying?;
+        let (nick, body) = self.quote_of(&id)?;
+        Some(
+            container(
+                row![
+                    icon(&ICONS.reply, 14.0, MUTED),
+                    text("Respondendo a").size(13).color(MUTED),
+                    text(nick).size(13).font(ui::SEMIBOLD).color(TEXT),
+                    container(text(body).size(13).color(FAINT).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true),
+                    button(icon(&ICONS.x, 14.0, MUTED)).padding(4).style(btn_ghost).on_press(Msg::X(XMsg::Reply(None))),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 10])
+            .into(),
+        )
+    }
+
+    /// Corpo em modo de seleção (no lugar do texto da mensagem `id`), se for o caso.
+    pub(crate) fn selectable_body(&self, id: &MsgId) -> Option<Element<'_, Msg>> {
+        let (sid, content) = self.x.selecting.as_ref()?;
+        if sid != id {
+            return None;
+        }
+        let ed = text_editor(content)
+            .on_action(|a| Msg::X(XMsg::SelectAction(a)))
+            .size(15)
+            .padding([4, 6])
+            .height(Length::Shrink)
+            // dentro da rolagem a altura máxima é infinita e o editor não desenha nada
+            .max_height(4000.0)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .style(crate::style::editor_select);
+        Some(
+            column![
+                ed,
+                row![
+                    text("Selecione com o mouse · Ctrl+C copia").size(11).color(FAINT),
+                    space().width(Length::Fill),
+                    button(text("Copiar").size(12).font(ui::MEDIUM)).padding([3, 10]).style(btn_secondary).on_press(Msg::X(XMsg::CopySelection)),
+                    button(text("Pronto").size(12).font(ui::MEDIUM)).padding([3, 10]).style(btn_secondary).on_press(Msg::X(XMsg::Select(None))),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(4)
+            .into(),
+        )
+    }
+
+    /// Botões de responder e selecionar para a barra de ações da mensagem.
+    pub(crate) fn extra_actions(&self, id: MsgId, has_text: bool) -> Vec<Element<'_, Msg>> {
+        let tip = |e: iced::widget::Button<'static, Msg>, t: &'static str| -> Element<'static, Msg> {
+            tooltip(e, container(text(t).size(12)).padding([4, 8]).style(toast), tooltip::Position::Top).into()
+        };
+        let mut v = vec![tip(button(icon(&ICONS.reply, 15.0, MUTED)).padding(6).style(btn_ghost).on_press(Msg::X(XMsg::Reply(Some(id)))), "Responder")];
+        if has_text {
+            v.push(tip(
+                button(icon(&ICONS.text_select, 15.0, MUTED)).padding(6).style(btn_ghost).on_press(Msg::X(XMsg::Select(Some(id)))),
+                "Selecionar texto",
+            ));
+        }
+        v
+    }
+
+    /// Pede/atualiza as prévias dos convites que aparecem nas mensagens abertas.
+    pub(crate) fn refresh_invites(&mut self) {
+        let Some(n) = &self.node else { return };
+        let bodies: Vec<String> = self
+            .messages
+            .iter()
+            .filter(|m| !m.deleted)
+            .map(|m| m.body.clone())
+            .chain(self.gmessages.iter().map(|m| m.body.clone()))
+            .filter(|b| b.contains("SRV") || b.contains("srv"))
+            .collect();
+        let mut seen = Vec::new();
+        for b in bodies {
+            for (code, inv) in invite_codes(&b) {
+                seen.push(inv.guild);
+                if let Some(p) = n.guild_preview(&code) {
+                    let same = self.x.invites.get(&inv.guild).is_some_and(|(old, _)| *old == p);
+                    if !same {
+                        let h = (!p.icon.is_empty()).then(|| image::Handle::from_bytes(p.icon.clone()));
+                        self.x.invites.insert(inv.guild, (p, h));
+                    }
+                }
+            }
+        }
+        self.x.invites.retain(|g, _| seen.contains(g));
+    }
+
+    /// Cartões dos convites citados no texto.
+    pub(crate) fn invite_cards(&self, body: &str) -> Option<Element<'_, Msg>> {
+        if !(body.contains("SRV") || body.contains("srv")) {
+            return None;
+        }
+        let codes = invite_codes(body);
+        if codes.is_empty() {
+            return None;
+        }
+        let mut col = column![].spacing(8);
+        for (code, inv) in codes {
+            col = col.push(self.invite_card(code, &inv));
+        }
+        Some(col.into())
+    }
+
+    fn invite_card(&self, code: String, inv: &GuildInvite) -> Element<'_, Msg> {
+        let n = self.node.as_ref();
+        let joined = self.guilds.iter().any(|g| g.id == inv.guild);
+        let mine = n.is_some_and(|n| inv.peer.addr.id == n.id());
+        let pv = self.x.invites.get(&inv.guild);
+        let name = pv.map(|(p, _)| p.name.clone()).unwrap_or_else(|| inv.name.clone());
+        let icon_el: Element<_> = match pv.and_then(|(_, h)| h.clone()) {
+            Some(h) => image(h).width(56).height(56).border_radius(14.0).into(),
+            None => container(text(name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()).size(24).font(ui::BOLD).color(TEXT))
+                .center_x(56)
+                .center_y(56)
+                .style(panel(CARD2, 14.0))
+                .into(),
+        };
+        let mut info = column![
+            text("CONVITE PARA UMA GUILDA").size(11).font(ui::SEMIBOLD).color(FAINT),
+            text(name.clone()).size(17).font(ui::BOLD).color(TEXT).wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(3);
+        match pv {
+            Some((p, _)) => {
+                if !p.about.trim().is_empty() {
+                    info = info.push(text(p.about.clone()).size(13).color(MUTED).wrapping(text::Wrapping::WordOrGlyph));
+                }
+                info = info.push(
+                    row![
+                        container(space().width(8).height(8)).style(panel(GOOD, 4.0)),
+                        text(format!("{} online", p.online)).size(12).color(MUTED),
+                        container(space().width(8).height(8)).style(panel(FAINT, 4.0)),
+                        text(format!("{} {}", p.members, if p.members == 1 { "membro" } else { "membros" })).size(12).color(MUTED),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
+            }
+            None => info = info.push(text("Buscando informações com quem convidou…").size(12).color(FAINT)),
+        }
+        let valid = pv.is_none_or(|(p, _)| p.valid);
+        let btn: Element<_> = if joined {
+            button(text("Abrir").size(13).font(ui::SEMIBOLD)).padding([8, 16]).style(btn_secondary).on_press(Msg::X(XMsg::OpenGuild(inv.guild))).into()
+        } else if !valid {
+            container(text("Convite expirado").size(12).color(FAINT)).padding([8, 4]).into()
+        } else if mine {
+            space().into()
+        } else {
+            button(text("Entrar").size(13).font(ui::SEMIBOLD).color(ACCENT_INK)).padding([8, 18]).style(btn_primary).on_press(Msg::X(XMsg::Join(code))).into()
+        };
+        container(row![icon_el, info.width(Length::Fill), btn].spacing(14).align_y(Alignment::Center))
+            .padding(14)
+            .max_width(460)
+            .style(card)
+            .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acha_convites_no_texto() {
+        assert!(invite_codes("oi, tudo bem? SRVxyz não é código").is_empty());
+        assert!(without_invites("sem convite").is_none());
+        assert_eq!(snippet("linha 1\n  linha 2", 100), "linha 1 linha 2");
+        assert_eq!(snippet("abcdef", 3), "abc…");
+    }
+}

@@ -289,3 +289,24 @@ async fn migra_amizade_da_fase_1() {
     assert_eq!(a2.messages(&idb, 10).last().unwrap().body, "conversa da fase 1");
     until("online pela conta", || a2.is_online(&idb) && b.is_online(&ida)).await;
 }
+
+/// Responder mensagens: chega junto e, offline, vai na fila com o vínculo.
+#[tokio::test(flavor = "multi_thread")]
+async fn responder_mensagem() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, _arx) = node(&dir, "Ana").await;
+    let (b, _brx) = node(&dir, "Bruno").await;
+    let (ida, idb) = (a.user_id().unwrap(), b.user_id().unwrap());
+    befriend(&a, &b).await;
+    let q = a.send_text(&idb, "vamos jogar hoje?").unwrap();
+    until("chegou", || b.messages(&ida, 10).iter().any(|m| m.id == q)).await;
+    let r = b.send_reply(&ida, "bora, às 20h", q).unwrap();
+    until("resposta com vínculo", || a.messages(&idb, 10).iter().any(|m| m.id == r && m.reply == Some(q))).await;
+    assert_eq!(b.message(&r).unwrap().reply, Some(q));
+    // offline: a resposta espera e chega com o vínculo
+    a.shutdown().await;
+    drop(a);
+    let r2 = b.send_reply(&ida, "esqueci de dizer: leva o controle", q).unwrap();
+    let (a2, _a2rx) = Node::start(cfg(&dir, "Ana")).await.unwrap();
+    until("resposta offline com vínculo", || a2.messages(&idb, 10).iter().any(|m| m.id == r2 && m.reply == Some(q))).await;
+}

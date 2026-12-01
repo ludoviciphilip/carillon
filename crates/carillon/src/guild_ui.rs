@@ -213,6 +213,8 @@ impl App {
         let all = n.guild_messages(&g, &ch, limit);
         self.msg_more = all.len() >= limit;
         self.gmessages = all.into_iter().filter(|m| !m.deleted).collect();
+        self.messages.clear();
+        self.refresh_invites();
         let paths: Vec<String> = self
             .gmessages
             .iter()
@@ -245,7 +247,7 @@ impl App {
         Task::batch([operation::focus(COMPOSER), to_bottom()])
     }
 
-    fn first_channel(&self, g: &GuildId) -> Option<ChannelId> {
+    pub(crate) fn first_channel(&self, g: &GuildId) -> Option<ChannelId> {
         let s = self.state(g)?;
         self.last_channel
             .get(g)
@@ -301,6 +303,7 @@ impl App {
                 let u = self.state(&g).and_then(|s| guild::sorted_members(s).into_iter().map(|m| m.user).find(|u| Some(*u) != me))?;
                 return Some(Task::batch([open, self.update_guild(GMsg::Member(g, u))]));
             }
+            _ if v.ends_with("-reply") || v.ends_with("-select") => {}
             _ => return None,
         }
         Some(open)
@@ -1073,21 +1076,29 @@ impl App {
         let mention = !mine && me.is_some_and(|me| s.mentions_user(&m.body, &me));
 
         let mut body = Column::new().spacing(6);
-        if let Some(r) = m.reply
-            && let Some(orig) = self.gmessages.iter().find(|x| x.id == r)
-        {
-            body = body.push(
-                text(format!("↪ {}: {}", s.name_of(&orig.author), orig.body.chars().take(80).collect::<String>()))
-                    .size(12)
-                    .color(FAINT),
-            );
+        if let Some(r) = &m.reply {
+            let c = self.gmessages.iter().find(|x| x.id == *r).and_then(|o| s.color(&o.author)).map(rgb).unwrap_or(TEXT);
+            body = body.push(self.reply_quote(r, c));
         }
         if !m.body.is_empty() {
-            let mut line = row![self.body_text(s, &m.body)].spacing(6).align_y(Alignment::End);
+            let stripped = crate::msg_ui::without_invites(&m.body);
+            let shown = match (self.selectable_body(&m.id), &stripped) {
+                (Some(sel), _) => Some(sel),
+                (None, Some(t)) if t.is_empty() => None,
+                (None, Some(t)) => Some(self.body_text(s, t)),
+                (None, None) => Some(self.body_text(s, &m.body)),
+            };
+            let mut line = row![].spacing(6).align_y(Alignment::End);
+            if let Some(shown) = shown {
+                line = line.push(shown);
+            }
             if m.edited > 0 {
                 line = line.push(text("(editado)").size(11).color(FAINT));
             }
             body = body.push(line);
+            if let Some(cards) = self.invite_cards(&m.body) {
+                body = body.push(cards);
+            }
         }
         if let Some(file) = &m.file {
             let available = !self.guild_file_peers_offline(s, m);
@@ -1132,6 +1143,9 @@ impl App {
 
         let mut actions = row![].spacing(2);
         if hovered {
+            for a in self.extra_actions(m.id, !m.body.is_empty()) {
+                actions = actions.push(a);
+            }
             if !m.body.is_empty() {
                 actions = actions.push(button(icon(&ICONS.copy, 15.0, MUTED)).padding(6).style(btn_ghost).on_press(Msg::CopyText(m.body.clone())));
             }
@@ -1170,10 +1184,10 @@ impl App {
     }
 
     /// Texto da mensagem com as menções destacadas (mostra o apelido; clicável).
-    fn body_text<'a>(&'a self, s: &'a GuildState, body: &'a str) -> Element<'a, Msg> {
+    fn body_text<'a>(&'a self, s: &'a GuildState, body: &str) -> Element<'a, Msg> {
         let ms = s.mentions(body);
         if ms.is_empty() {
-            return text(body.to_string()).size(15).color(TEXT).line_height(1.4).into();
+            return text(body.to_string()).size(15).color(TEXT).line_height(1.4).wrapping(text::Wrapping::WordOrGlyph).into();
         }
         let me = self.me();
         let mut spans = Vec::new();
@@ -1203,6 +1217,7 @@ impl App {
             .size(15)
             .color(TEXT)
             .line_height(1.4)
+            .wrapping(text::Wrapping::WordOrGlyph)
             .on_link_click(move |u: EndpointId| Msg::G(GMsg::Member(g, u)))
             .into()
     }

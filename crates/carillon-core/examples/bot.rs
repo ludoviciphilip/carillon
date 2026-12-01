@@ -131,6 +131,8 @@ fn set_recorder(e: &Option<carillon_voice::Engine>) {
     }
 }
 
+static INVITE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let nick = std::env::args().nth(1).unwrap_or_else(|| "Sininho".into());
@@ -193,6 +195,8 @@ async fn main() -> anyhow::Result<()> {
         if let Ok(out) = std::env::var("BOT_INVITE_OUT") {
             std::fs::write(out, &code)?;
         }
+        // BOT_SAY pode citar o convite com {convite}
+        let _ = INVITE.set(code.clone());
         guild_say(&node, g, say.clone(), None);
     }
     // BOT_GUILD_BURST=N: manda N mensagens numeradas de uma vez no 1º canal (testes de rolagem)
@@ -257,7 +261,8 @@ async fn main() -> anyhow::Result<()> {
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_millis(5000)).await;
                         for line in say.split('|') {
-                            let _ = n.send_text(&f.id, line);
+                            let line = line.replace("{convite}", INVITE.get().map(|s| s.as_str()).unwrap_or(""));
+                            let _ = n.send_text(&f.id, &line);
                             tokio::time::sleep(Duration::from_millis(3500)).await;
                         }
                     });

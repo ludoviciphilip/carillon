@@ -99,6 +99,25 @@ pub enum Wire {
     Party { room: crate::node::Room, rev: u64, by: [u8; 32], video: Option<crate::node::PartyVideo> },
     /// Atividade completa (vídeo ou música, com fila).
     Party2 { room: crate::node::Room, rev: u64, by: [u8; 32], state: Option<crate::node::PartyState> },
+    /// A DM `id` (mandada logo antes, no mesmo stream) responde a `reply`. Separado do
+    /// `Dm` para versões antigas continuarem recebendo a mensagem (só sem o vínculo).
+    DmReply { id: MsgId, reply: MsgId },
+    /// Prévia de uma guilda a partir de um convite (para o cartão no chat).
+    GuildPreviewReq { guild: GuildId, invite: InviteId },
+    GuildPreview { guild: GuildId, info: Option<GuildPreview> },
+}
+
+/// O que um membro conta sobre a guilda para quem recebeu um convite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuildPreview {
+    pub name: String,
+    pub icon: Vec<u8>,
+    /// Tópico do primeiro canal de texto (a "descrição" da guilda).
+    pub about: String,
+    pub members: u32,
+    pub online: u32,
+    /// Convite ainda vale?
+    pub valid: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

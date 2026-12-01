@@ -18,6 +18,15 @@ pub(super) struct PendingJoin {
     pub asked: HashSet<DeviceId>,
 }
 
+/// Pedido de prévia de um convite (ver `Node::guild_preview`).
+pub(super) struct PreviewJob {
+    pub invite: InviteId,
+    pub devices: Vec<DeviceId>,
+    pub asked: HashSet<DeviceId>,
+    pub started: Instant,
+    pub info: Option<crate::proto::GuildPreview>,
+}
+
 /// Quadros de eventos: no máximo isto de bytes cada.
 const CHUNK_BYTES: usize = 1_200_000;
 
@@ -259,6 +268,69 @@ impl Node {
         Ok(inv.name)
     }
 
+    /// Prévia da guilda de um convite `SRV…` (nome do código; ícone, descrição e membros
+    /// perguntados a quem pode atender). `None` = ainda não chegou: o pedido sai na primeira
+    /// chamada e o resultado avisa com `Event::GuildPreview`.
+    pub fn guild_preview(&self, code: &str) -> Option<crate::proto::GuildPreview> {
+        let inv = GuildInvite::decode(code).ok()?;
+        // já sou membro: monto daqui mesmo
+        if let Some(s) = self.guild(&inv.guild)
+            && self.inner.store.guild_joined(&inv.guild).unwrap_or(false)
+        {
+            return Some(self.preview_of(&s, &inv.invite));
+        }
+        let mut jobs = self.inner.previews.lock().unwrap();
+        if let Some(j) = jobs.get_mut(&inv.guild) {
+            // sem resposta em 20 s: tenta de novo
+            if j.info.is_none() && j.started.elapsed() > Duration::from_secs(20) {
+                j.asked.clear();
+                j.started = Instant::now();
+            } else {
+                return j.info.clone();
+            }
+        } else {
+            let mut devices = vec![inv.peer.addr.id];
+            devices.extend(inv.extra.iter().copied());
+            devices.retain(|d| *d != self.id());
+            if devices.is_empty() {
+                return None;
+            }
+            let _ = self.inner.store.upsert_device(&inv.peer.addr.id, inv.peer.user.as_ref(), None, Some(&inv.peer.encode()), None);
+            jobs.insert(inv.guild, PreviewJob { invite: inv.invite, devices, asked: HashSet::new(), started: Instant::now(), info: None });
+        }
+        let devices = jobs.get(&inv.guild).map(|j| j.devices.clone()).unwrap_or_default();
+        drop(jobs);
+        for d in devices {
+            let live = self.inner.sessions.lock().unwrap().get(&d).filter(|s| s.alive()).cloned();
+            match live {
+                Some(s) => self.ask_previews(&s),
+                None => self.dial_device_soon(d),
+            }
+        }
+        None
+    }
+
+    fn preview_of(&self, s: &GuildState, invite: &InviteId) -> crate::proto::GuildPreview {
+        let online = s.members.keys().filter(|u| self.user_id().as_ref() == Some(*u) || self.is_online(u)).count();
+        crate::proto::GuildPreview {
+            name: s.name.clone(),
+            icon: s.icon.clone(),
+            about: s.channels.iter().find(|c| !c.voice).map(|c| c.topic.clone()).unwrap_or_default(),
+            members: s.members.len() as u32,
+            online: online as u32,
+            valid: s.invite_valid(invite, now_ms()),
+        }
+    }
+
+    fn ask_previews(&self, s: &Session) {
+        let mut jobs = self.inner.previews.lock().unwrap();
+        for (g, j) in jobs.iter_mut() {
+            if j.info.is_none() && j.devices.contains(&s.device) && j.asked.insert(s.device) {
+                let _ = s.tx.send(Wire::GuildPreviewReq { guild: *g, invite: j.invite });
+            }
+        }
+    }
+
     fn ask_join(&self, s: &Session) {
         let mut joins = self.inner.joins.lock().unwrap();
         for (g, j) in joins.iter_mut() {
@@ -480,6 +552,7 @@ impl Node {
             self.emit(Event::Presence { peer: s.user, online: true });
         }
         self.ask_join(s);
+        self.ask_previews(s);
     }
 
     pub(super) fn handle_guild(&self, w: Wire, s: &Session) {
@@ -536,6 +609,34 @@ impl Node {
                     Some(r) => {
                         let _ = s.tx.send(Wire::JoinReply { guild, ok: false, reason: r.into() });
                     }
+                }
+            }
+            Wire::GuildPreviewReq { guild, invite } => {
+                // só conta de uma guilda em que estou e para quem tem um convite dela
+                let info = match (st.guild_joined(&guild).unwrap_or(false), self.guild(&guild)) {
+                    (true, Some(g)) if g.invites.contains_key(&invite) && !g.bans.contains_key(&s.user) => {
+                        Some(self.preview_of(&g, &invite))
+                    }
+                    _ => None,
+                };
+                let _ = s.tx.send(Wire::GuildPreview { guild, info });
+            }
+            Wire::GuildPreview { guild, info } => {
+                let Some(mut info) = info else { return };
+                let mut jobs = self.inner.previews.lock().unwrap();
+                let Some(j) = jobs.get_mut(&guild) else { return };
+                if !j.devices.contains(&s.device) {
+                    return;
+                }
+                info.name = info.name.chars().take(100).collect();
+                info.about = info.about.chars().take(300).collect();
+                if info.icon.len() > 512 * 1024 {
+                    info.icon.clear();
+                }
+                if j.info.as_ref() != Some(&info) {
+                    j.info = Some(info);
+                    drop(jobs);
+                    self.emit(Event::GuildPreview(guild));
                 }
             }
             Wire::JoinReply { guild, ok, reason } => {

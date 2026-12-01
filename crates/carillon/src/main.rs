@@ -11,6 +11,7 @@ mod screen_ui;
 mod party_ui;
 mod phone_ui;
 mod fun_ui;
+mod msg_ui;
 mod thumbs;
 mod tray;
 mod voice_ui;
@@ -37,9 +38,9 @@ use iced::{
 use style::*;
 use ui::{BOLD, ICONS, MEDIUM, SEMIBOLD, avatar, avatar_presence, icon};
 
-const COMPOSER: &str = "composer";
+pub(crate) const COMPOSER: &str = "composer";
 const ADD_INPUT: &str = "add-friend";
-const MSG_LOG: &str = "msg-log";
+pub(crate) const MSG_LOG: &str = "msg-log";
 /// Mensagens carregadas ao abrir uma conversa (e a cada vez que se chega no topo).
 pub(crate) const MSG_PAGE: usize = 60;
 pub(crate) const DEFAULT_DEV: &str = "Padrão do sistema";
@@ -212,6 +213,7 @@ enum Msg {
     Escape,
     Sent(Result<(), String>),
     Hover(Option<MsgId>),
+    X(msg_ui::XMsg),
     Unhover(MsgId),
     Delete(MsgId),
     CopyText(String),
@@ -382,6 +384,8 @@ struct App {
     progress: HashMap<MsgId, (u64, u64)>,
     typing: HashMap<EndpointId, Instant>,
     hovered: Option<MsgId>,
+    /// Responder, selecionar texto, cartões de convite.
+    x: msg_ui::MsgExtras,
     attachments: Vec<Attachment>,
     dragging: bool,
     focused: bool,
@@ -621,6 +625,8 @@ impl App {
         let (Some(n), Some(View::Dm(peer))) = (&self.node, self.view) else { return };
         self.messages = n.messages(&peer, self.msg_limit.max(MSG_PAGE));
         self.msg_more = self.messages.len() >= self.msg_limit.max(MSG_PAGE);
+        self.gmessages.clear();
+        self.refresh_invites();
         let paths: Vec<String> = self.messages.iter().filter(|m| m.file.as_ref().is_some_and(|f| is_image(&f.name))).filter_map(|m| m.file_path.clone()).collect();
         // imagens de outras conversas saem da memória
         self.media.retain(|k, _| paths.contains(k));
@@ -711,6 +717,10 @@ impl App {
                     let _ = std::fs::remove_file(&a.path);
                 }
             }
+        }
+        if self.view != Some(v) {
+            self.x.replying = None;
+            self.x.selecting = None;
         }
         self.view = Some(v);
         self.hovered = None;
@@ -838,6 +848,7 @@ impl App {
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
         match msg {
             Msg::Fun(m) => self.update_fun(m),
+            Msg::X(m) => self.update_extras(m),
             Msg::LogScrolled(v) => {
                 // a lista é ancorada embaixo: o "invertido" é a distância até o topo
                 if self.msg_more && v.absolute_offset_reversed().y < 400.0 {
@@ -886,12 +897,15 @@ impl App {
                         .max_by_key(|f| f.nick == "Sininho")
                         .map(|f| View::Dm(f.id))
                         .unwrap_or(View::Friends(Tab::Online)),
-                    Ok("dm") => self
-                        .friends
-                        .iter()
-                        .find(|f| f.state == FriendState::Friend)
-                        .map(|f| View::Dm(f.id))
-                        .unwrap_or(View::Friends(Tab::Online)),
+                    Ok(v) if v == "dm" || v.starts_with("dm-") => {
+                        let want = std::env::var("CARILLON_DM_NICK").ok();
+                        self.friends
+                            .iter()
+                            .filter(|f| f.state == FriendState::Friend)
+                            .find(|f| want.as_ref().is_none_or(|w| &f.nick == w))
+                            .map(|f| View::Dm(f.id))
+                            .unwrap_or(View::Friends(Tab::Online))
+                    }
                     _ => View::Friends(if self.friends.is_empty() { Tab::Add } else { Tab::Online }),
                 };
                 let has_account = self.node.as_ref().is_some_and(|n| n.has_account());
@@ -941,6 +955,11 @@ impl App {
                     && let Some(t) = self.guild_start_view(&v)
                 {
                     open = t;
+                }
+                if let Ok(v) = std::env::var("CARILLON_START_VIEW")
+                    && (v.ends_with("-reply") || v.ends_with("-select") || v.ends_with("-join"))
+                {
+                    open = Task::batch([open, Task::future(tokio::time::sleep(Duration::from_millis(std::env::var("CARILLON_TEST_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2500)))).map(move |_| Msg::X(msg_ui::XMsg::Test(v.clone())))]);
                 }
                 if update::enabled() {
                     open = Task::batch([
@@ -1310,8 +1329,11 @@ impl App {
                     if self.composer.trim().is_empty() {
                         return Task::none();
                     }
-                    match n.guild_send(&g, &ch, &self.composer, None) {
-                        Ok(_) => self.composer.clear(),
+                    match n.guild_send(&g, &ch, &self.composer, self.x.replying) {
+                        Ok(_) => {
+                            self.composer.clear();
+                            self.x.replying = None;
+                        }
                         Err(e) => self.toast(format!("{e:#}")),
                     }
                     return Task::none();
@@ -1333,8 +1355,15 @@ impl App {
                 if self.composer.trim().is_empty() {
                     return Task::none();
                 }
-                match n.send_text(&p, &self.composer) {
-                    Ok(_) => self.composer.clear(),
+                let sent = match self.x.replying {
+                    Some(r) => n.send_reply(&p, &self.composer, r),
+                    None => n.send_text(&p, &self.composer),
+                };
+                match sent {
+                    Ok(_) => {
+                        self.composer.clear();
+                        self.x.replying = None;
+                    }
                     Err(e) => self.toast(format!("{e:#}")),
                 }
                 Task::none()
@@ -1441,6 +1470,9 @@ impl App {
                 }
                 if self.editing.take().is_some() {
                     self.composer.clear();
+                }
+                if self.x.selecting.take().is_some() || self.x.replying.take().is_some() {
+                    return Task::none();
                 }
                 self.guild_menu = false;
                 while let Some(a) = self.attachments.pop() {
@@ -1838,6 +1870,7 @@ impl App {
             | Event::GuildTyping { .. }
             | Event::Joined(_)
             | Event::GuildGone { .. }) => return self.on_guild_event(e),
+            Event::GuildPreview(_) => self.refresh_invites(),
             Event::History { peer, count } => {
                 if count > 0 {
                     let nick = self.friend(&peer).map(|f| f.nick.clone()).unwrap_or_default();
@@ -2463,7 +2496,7 @@ impl App {
         let mut prev: Option<&Message> = None;
         for m in &self.messages {
             let grouped =
-                prev.is_some_and(|p| p.outgoing == m.outgoing && m.ts - p.ts < 5 * 60 * 1000 && !p.deleted);
+                prev.is_some_and(|p| p.outgoing == m.outgoing && m.ts - p.ts < 5 * 60 * 1000 && !p.deleted && m.reply.is_none());
             col = col.push(self.message_view(f, m, grouped));
             prev = Some(m);
         }
@@ -2545,8 +2578,10 @@ impl App {
         };
         let panel: Element<_> = self.fun_panel().unwrap_or_else(|| space().into());
         let strip: Element<_> = self.shortcode_strip().unwrap_or_else(|| space().into());
+        let reply: Element<_> = self.reply_bar().unwrap_or_else(|| space().into());
         container(
             column![
+            reply,
             panel,
             strip,
             tray,
@@ -2632,8 +2667,23 @@ impl App {
                     .font(iced::Font { style: iced::font::Style::Italic, ..ui::INTER }),
             );
         } else {
+            if let Some(r) = &m.reply {
+                body = body.push(self.reply_quote(r, ACCENT2));
+            }
             if !m.body.is_empty() {
-                body = body.push(text(m.body.clone()).size(15).color(TEXT).line_height(1.4));
+                match self.selectable_body(&m.id) {
+                    Some(sel) => body = body.push(sel),
+                    None => {
+                        let shown = msg_ui::without_invites(&m.body).unwrap_or_else(|| m.body.clone());
+                        if !shown.is_empty() {
+                            // códigos e links longos sem espaço quebram na borda
+                            body = body.push(text(shown).size(15).color(TEXT).line_height(1.4).wrapping(text::Wrapping::WordOrGlyph));
+                        }
+                    }
+                }
+                if let Some(cards) = self.invite_cards(&m.body) {
+                    body = body.push(cards);
+                }
             }
             if let Some(file) = &m.file {
                 body = body.push(self.file_view(m, file));
@@ -2700,6 +2750,9 @@ impl App {
         // ações ao passar o mouse
         let mut actions = row![].spacing(2);
         if hovered && !m.deleted {
+            for a in self.extra_actions(m.id, !m.body.is_empty()) {
+                actions = actions.push(a);
+            }
             if !m.body.is_empty() {
                 actions = actions.push(
                     button(icon(&ICONS.copy, 15.0, MUTED))

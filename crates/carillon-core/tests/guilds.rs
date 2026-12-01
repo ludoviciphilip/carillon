@@ -206,3 +206,27 @@ async fn convite_revogado_e_dissolver() {
     assert!(matches!(&ev, Event::GuildGone { reason, .. } if reason.contains("dissolvida")), "{ev:?}");
     assert!(b.guilds().is_empty());
 }
+
+/// Convite colado no chat: quem ainda não é membro vê nome, ícone, descrição e membros.
+#[tokio::test(flavor = "multi_thread")]
+async fn previa_do_convite() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, _arx) = node(&dir, "Ana").await;
+    let (b, mut brx) = node(&dir, "Bruno").await;
+    let g = a.create_guild("Clube do Sino").unwrap();
+    let geral = a.guild(&g).unwrap().text_channels().find(|c| c.name == "geral").unwrap().id;
+    a.upsert_channel(&g, Some(geral), "geral", "Conversa sobre sinos e afins", false).unwrap();
+    let code = a.create_invite(&g, None).unwrap();
+    // quem é membro monta na hora
+    let own = a.guild_preview(&code).unwrap();
+    assert_eq!((own.name.as_str(), own.members, own.valid), ("Clube do Sino", 1, true));
+    // quem não é: pergunta e avisa quando chega
+    assert!(b.guild_preview(&code).is_none());
+    wait(&mut brx, "prévia chegar", |e| matches!(e, Event::GuildPreview(x) if *x == g)).await;
+    let p = b.guild_preview(&code).unwrap();
+    assert_eq!(p.name, "Clube do Sino");
+    assert_eq!(p.about, "Conversa sobre sinos e afins");
+    assert_eq!((p.members, p.valid), (1, true));
+    assert!(b.guild(&g).is_none(), "a prévia não entra na guilda");
+    assert!(b.guild_preview("SRVlixo").is_none());
+}
