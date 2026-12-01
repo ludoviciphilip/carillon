@@ -300,7 +300,13 @@ macro_rules! by_format {
             cpal::SampleFormat::F64 => $f::<f64>($($a),*),
             cpal::SampleFormat::I8 => $f::<i8>($($a),*),
             cpal::SampleFormat::U8 => $f::<u8>($($a),*),
-            f => Err(anyhow!("formato de áudio {f:?} não suportado")),
+            // placas USB/profissionais no Windows costumam vir em 24 bits
+            cpal::SampleFormat::I24 => $f::<cpal::I24>($($a),*),
+            cpal::SampleFormat::U24 => $f::<cpal::U24>($($a),*),
+            cpal::SampleFormat::U32 => $f::<u32>($($a),*),
+            cpal::SampleFormat::I64 => $f::<i64>($($a),*),
+            cpal::SampleFormat::U64 => $f::<u64>($($a),*),
+            f => Err(anyhow!("formato de áudio {f} não suportado")),
         }
     };
 }
