@@ -59,12 +59,18 @@ pub enum STab {
     Invites,
     Bans,
     Audit,
+    Network,
 }
 
 pub struct Settings {
     pub guild: GuildId,
     pub tab: STab,
     pub name: String,
+    /// Descrição (cartão de convite).
+    pub about: String,
+    /// Rascunho do modo relay.
+    pub relays: Vec<EndpointId>,
+    pub fallback: bool,
     pub icon: Option<Vec<u8>>,
     pub icon_handle: Option<image::Handle>,
     pub role: Option<RoleForm>,
@@ -116,6 +122,11 @@ pub enum GMsg {
     GIconPick,
     GIconPicked(Option<PathBuf>),
     GSaveMeta,
+    GAbout(String),
+    NetMode(bool),
+    NetRelay(EndpointId, bool),
+    NetFallback(bool),
+    NetSave,
     RoleSel(Option<RoleId>),
     RoleNew,
     RoleName(String),
@@ -297,6 +308,16 @@ impl App {
                 return Some(Task::batch([open, t, t2]));
             }
             "guild-members" => return Some(Task::batch([open, self.update_guild(GMsg::Settings(g, STab::Members))])),
+            "guild-network" => return Some(Task::batch([open, self.update_guild(GMsg::Settings(g, STab::Network))])),
+            "guild-relay" => {
+                // demo: liga o modo relay (dono = eu) e mostra o selo
+                if let Some(n) = &self.node
+                    && let Some(me) = n.user_id()
+                {
+                    let _ = n.set_guild_network(&g, &[me], true);
+                    let _ = n.set_guild_about(&g, "Guilda de testes do Carillon: sinos, Rust e café.");
+                }
+            }
             "guild-audit" => return Some(Task::batch([open, self.update_guild(GMsg::Settings(g, STab::Audit))])),
             "guild-member" => {
                 let me = self.me();
@@ -536,6 +557,9 @@ impl App {
                         guild: g,
                         tab,
                         name: s.name.clone(),
+                        about: s.about.clone(),
+                        relays: s.relays.clone(),
+                        fallback: s.relay_fallback,
                         icon: None,
                         icon_handle,
                         role: None,
@@ -586,7 +610,49 @@ impl App {
             }
             GMsg::GSaveMeta => {
                 let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal else { return Task::none() };
-                s.msg = Some(n.set_guild_meta(&s.guild, &s.name, s.icon.take()).map(|_| "Salvo.".into()).map_err(err));
+                let about_changed = self.guilds.iter().find(|x| x.id == s.guild).is_some_and(|x| x.about != s.about);
+                let mut r = n.set_guild_meta(&s.guild, &s.name, s.icon.take());
+                if r.is_ok() && about_changed {
+                    r = n.set_guild_about(&s.guild, &s.about);
+                }
+                s.msg = Some(r.map(|_| "Salvo.".into()).map_err(err));
+            }
+            GMsg::GAbout(v) => {
+                if let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal {
+                    s.about = v.chars().take(300).collect();
+                }
+            }
+            GMsg::NetMode(on) => {
+                if let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal {
+                    s.relays.clear();
+                    if on && let Some(me) = n.user_id() {
+                        s.relays.push(me);
+                    }
+                    s.msg = None;
+                }
+            }
+            GMsg::NetRelay(u, on) => {
+                if let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal {
+                    s.relays.retain(|x| *x != u);
+                    if on && s.relays.len() < 8 {
+                        s.relays.push(u);
+                    }
+                    s.msg = None;
+                }
+            }
+            GMsg::NetFallback(v) => {
+                if let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal {
+                    s.fallback = v;
+                    s.msg = None;
+                }
+            }
+            GMsg::NetSave => {
+                let Some(Modal::Guild(GModal::Settings(s))) = &mut self.modal else { return Task::none() };
+                s.msg = Some(
+                    n.set_guild_network(&s.guild, &s.relays, s.fallback)
+                        .map(|_| if s.relays.is_empty() { "Salvo: a guilda voltou ao P2P direto.".into() } else { "Salvo: agora tudo passa pelos relays. Todos os membros veem essa configuração.".into() })
+                        .map_err(err),
+                );
             }
             GMsg::RoleSel(id) => {
                 let form = id.and_then(|id| {
@@ -958,6 +1024,9 @@ impl App {
                 .push(text(c.topic.clone()).size(13).color(MUTED).wrapping(text::Wrapping::None));
         }
         head = head.push(space::horizontal());
+        if let Some(b) = self.relay_badge(s) {
+            head = head.push(b);
+        }
         if p & perm::CREATE_INVITE != 0 {
             head = head.push(tooltip(
                 button(icon(&ICONS.user_plus, 19.0, MUTED)).padding(8).style(btn_ghost).on_press(Msg::G(GMsg::Invite(g))),
@@ -1300,6 +1369,13 @@ impl App {
                 .align_y(Alignment::Center);
                 if s.is_owner(&m.user) {
                     r = r.push(icon(&ICONS.crown, 14.0, ACCENT));
+                }
+                if s.is_relay(&m.user) {
+                    r = r.push(tooltip(
+                        icon(&ICONS.radio_tower, 14.0, ACCENT2),
+                        container(text("Relay da guilda: o tráfego dos membros passa por aqui").size(12)).padding([5, 9]).style(toast),
+                        tooltip::Position::Left,
+                    ));
                 }
                 col = col.push(
                     button(r).width(Length::Fill).padding([5, 8]).style(btn_item(false)).on_press(Msg::G(GMsg::Member(s.id, m.user))),
@@ -1692,6 +1768,7 @@ impl App {
             tab("Convites", &ICONS.link, STab::Invites),
             tab("Banimentos", &ICONS.ban, STab::Bans),
             tab("Registro", &ICONS.scroll, STab::Audit),
+            tab("Rede e privacidade", &ICONS.radio_tower, STab::Network),
         ]
         .spacing(2)
         .width(190);
@@ -1703,6 +1780,7 @@ impl App {
             STab::Invites => self.tab_invites(s, my),
             STab::Bans => self.tab_bans(s, my),
             STab::Audit => self.tab_audit(s),
+            STab::Network => self.tab_network(s, st),
         };
         let msg: Element<_> = match &st.msg {
             Some(Ok(t)) => text(t.clone()).size(13).color(GOOD).into(),
@@ -1718,6 +1796,109 @@ impl App {
         ]
         .height(520);
         modal_frame("Configurações da guilda", body.into(), 900.0)
+    }
+
+    /// Selo público no topo do canal: a guilda passa por relays.
+    fn relay_badge<'a>(&'a self, s: &'a GuildState) -> Option<Element<'a, Msg>> {
+        if !s.relay_mode() {
+            return None;
+        }
+        let n = self.node.as_ref()?;
+        let online = n.guild_relays_online(&s.id);
+        let direct = n.guild_direct(s);
+        let names: Vec<String> = s.relays.iter().map(|r| s.name_of(r)).collect();
+        let (color, label) = if direct {
+            (WARN, "P2P direto")
+        } else if online.is_empty() {
+            (FAINT, "Relay offline")
+        } else {
+            (ACCENT2, "Via relay")
+        };
+        let tip = format!(
+            "Esta guilda passa pelos relays: {}.\nSeu IP só fica visível para eles; os outros membros não conectam direto em você.\nSem nenhum relay online: {}.{}",
+            names.join(", "),
+            if s.relay_fallback { "volta ao P2P direto (IPs visíveis entre membros)" } else { "a guilda espera um relay voltar" },
+            if direct { "\nAgora: nenhum relay online, usando P2P direto." } else { "" }
+        );
+        Some(
+            tooltip(
+                button(row![icon(&ICONS.radio_tower, 15.0, color), text(label).size(12).font(MEDIUM).color(color)].spacing(6).align_y(Alignment::Center))
+                    .padding([5, 9])
+                    .style(btn_ghost)
+                    .on_press(Msg::G(GMsg::Settings(s.id, STab::Network))),
+                container(text(tip).size(12)).padding([7, 10]).max_width(340).style(toast),
+                tooltip::Position::Bottom,
+            )
+            .into(),
+        )
+    }
+
+    fn tab_network<'a>(&'a self, s: &'a GuildState, st: &'a Settings) -> Element<'a, Msg> {
+        let owner = me_owner(self, s);
+        let on = !st.relays.is_empty();
+        let mut col = column![
+            text("Rede e privacidade").size(18).font(SEMIBOLD),
+            text("Normalmente os membros de uma guilda conectam direto entre si, e cada um vê o IP dos outros. No modo relay, todo o tráfego (mensagens, voz, tela, arquivos) passa pelo PC do dono e de quem ele escolher: cada membro só vê o IP dos relays, e quem transmite manda uma cópia só (o relay distribui), o que ajuda em salas grandes.")
+                .size(13)
+                .color(MUTED),
+            text("Essa configuração é pública: todos os membros veem quem são os relays. Os relays enxergam o conteúdo que passa por eles (como membros da guilda, já enxergariam).")
+                .size(12)
+                .color(FAINT),
+            row![
+                column![
+                    text("Passar tudo pelos relays").size(15).font(SEMIBOLD),
+                    text(if owner { "Só o dono muda isso." } else { "Só o dono muda isso; aqui você vê como está." }).size(12).color(MUTED),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                toggler(on).on_toggle_maybe(owner.then_some(|v| Msg::G(GMsg::NetMode(v)))).size(22),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(14);
+        if on {
+            col = col.push(text("RELAYS (ATÉ 8)").size(11).font(SEMIBOLD).color(FAINT));
+            let online = self.node.as_ref().map(|n| n.guild_relays_online(&s.id)).unwrap_or_default();
+            let mut list = column![].spacing(4);
+            for m in guild::sorted_members(s) {
+                let is = st.relays.contains(&m.user);
+                if !owner && !is {
+                    continue;
+                }
+                let status = if online.contains(&m.user) { ("online", GOOD) } else { ("offline", FAINT) };
+                list = list.push(
+                    row![
+                        toggler(is).on_toggle_maybe(owner.then_some(move |v| Msg::G(GMsg::NetRelay(m.user, v)))).size(18),
+                        text(m.nick.clone()).size(14).width(Length::Fill),
+                        text(if is { status.0 } else { "" }).size(12).color(status.1),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                );
+            }
+            col = col.push(list);
+            col = col.push(
+                row![
+                    column![
+                        text("Liberar P2P direto se nenhum relay estiver online").size(14).font(SEMIBOLD),
+                        text("Depois de 30 s sem relay, os membros voltam a conectar direto (e a ver o IP uns dos outros) até um relay voltar. Desligado: a guilda espera.").size(12).color(MUTED),
+                    ]
+                    .spacing(3)
+                    .width(Length::Fill),
+                    toggler(st.fallback).on_toggle_maybe(owner.then_some(|v| Msg::G(GMsg::NetFallback(v)))).size(22),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+        if owner {
+            col = col.push(button(text("Salvar").size(14).font(SEMIBOLD)).padding([8, 18]).style(btn_primary).on_press(Msg::G(GMsg::NetSave)));
+        }
+        col = col.push(
+            text("Proteção extra: um membro mal-intencionado ainda pode tentar descobrir seu IP conectando direto em você. Para isso não acontecer de jeito nenhum, ligue também \"Esconder meu IP\" nas suas Configurações.")
+                .size(12)
+                .color(FAINT),
+        );
+        col.into()
     }
 
     fn tab_overview<'a>(&'a self, s: &'a GuildState, st: &'a Settings, my: u64) -> Element<'a, Msg> {
@@ -1758,6 +1939,15 @@ impl App {
             ]
             .spacing(20)
             .align_y(Alignment::Center),
+            column![
+                text("DESCRIÇÃO (APARECE NO CARTÃO DE CONVITE)").size(11).font(SEMIBOLD).color(FAINT),
+                text_input("Sobre o que é esta guilda?", &st.about)
+                    .on_input_maybe(can.then_some(|v| Msg::G(GMsg::GAbout(v))))
+                    .padding([10, 12])
+                    .size(14)
+                    .style(input),
+            ]
+            .spacing(6),
             container(space().height(1)).width(Length::Fill).style(bg(LINE)),
             row![
                 column![

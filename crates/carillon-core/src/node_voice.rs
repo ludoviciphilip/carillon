@@ -255,14 +255,11 @@ impl Node {
             .filter(|(_, (_, st))| st.room == Some(room))
             .map(|(d, _)| *d)
             .collect();
-        let sessions = self.inner.sessions.lock().unwrap();
-        for dev in targets {
-            if let Some(s) = sessions.get(&dev)
-                && s.alive()
-            {
-                let _ = s.conn.send_datagram(d.clone());
-            }
-        }
+        let live: Vec<Session> = {
+            let sessions = self.inner.sessions.lock().unwrap();
+            targets.iter().filter_map(|dev| sessions.get(dev).filter(|s| s.alive()).cloned()).collect()
+        };
+        self.send_datagram_many(&live, d);
     }
 
     /// Depois de mudança numa guilda: tira das salas quem não pode mais estar lá
@@ -341,6 +338,9 @@ impl Node {
     }
 
     fn voice_datagram(&self, s: &Session, d: &[u8]) {
+        if self.relay_datagram(s, d) {
+            return;
+        }
         if d.first() == Some(&node_screen::DGRAM_SCREEN_AUDIO) {
             return self.screen_audio_datagram(s, d);
         }

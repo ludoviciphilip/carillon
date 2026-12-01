@@ -5,7 +5,6 @@
 //! Quadros: u32 big-endian com o tamanho + postcard.
 
 use anyhow::{Result, bail};
-use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -105,6 +104,20 @@ pub enum Wire {
     /// Prévia de uma guilda a partir de um convite (para o cartão no chat).
     GuildPreviewReq { guild: GuildId, invite: InviteId },
     GuildPreview { guild: GuildId, info: Option<GuildPreview> },
+    // ---- túneis por um relay de guilda (v0.15). Membro → relay:
+    /// Abrir um túnel com `to` (aparelho) por mim, em nome da guilda `guild`.
+    TunnelOpen { guild: GuildId, to: [u8; 32] },
+    /// Bytes do canal de controle para `to`.
+    TunnelSend { to: [u8; 32], data: Vec<u8> },
+    TunnelClose { to: [u8; 32] },
+    // Relay → membro:
+    /// `from` abriu um túnel com você por mim.
+    TunnelIncoming { guild: GuildId, from: [u8; 32] },
+    TunnelRecv { from: [u8; 32], data: Vec<u8> },
+    TunnelClosed { from: [u8; 32] },
+    // Dentro do túnel (prova de que o outro lado é mesmo o aparelho, não o relay):
+    TunnelChallenge { c: [u8; 32] },
+    TunnelAuth { sig: Vec<u8> },
 }
 
 /// O que um membro conta sobre a guilda para quem recebeu um convite.
@@ -138,7 +151,7 @@ pub struct FileRequest {
     pub offset: u64,
 }
 
-pub async fn write_frame<T: Serialize>(s: &mut SendStream, v: &T) -> Result<()> {
+pub async fn write_frame<T: Serialize, W: tokio::io::AsyncWrite + Unpin>(s: &mut W, v: &T) -> Result<()> {
     let buf = postcard::to_stdvec(v)?;
     if buf.len() > MAX_FRAME {
         bail!("quadro grande demais ({} bytes)", buf.len());
@@ -149,7 +162,7 @@ pub async fn write_frame<T: Serialize>(s: &mut SendStream, v: &T) -> Result<()> 
 }
 
 /// Lê um quadro cru (`Ok(None)` no fim do stream).
-pub async fn read_raw(r: &mut RecvStream) -> Result<Option<Vec<u8>>> {
+pub async fn read_raw<R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Result<Option<Vec<u8>>> {
     let len = match r.read_u32().await {
         Ok(l) => l as usize,
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
@@ -164,7 +177,7 @@ pub async fn read_raw(r: &mut RecvStream) -> Result<Option<Vec<u8>>> {
 }
 
 /// `Ok(None)` quando o stream terminou de forma limpa.
-pub async fn read_frame<T: for<'de> Deserialize<'de>>(r: &mut RecvStream) -> Result<Option<T>> {
+pub async fn read_frame<T: for<'de> Deserialize<'de>, R: tokio::io::AsyncRead + Unpin>(r: &mut R) -> Result<Option<T>> {
     let len = match r.read_u32().await {
         Ok(l) => l as usize,
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),

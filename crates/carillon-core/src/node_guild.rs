@@ -89,6 +89,11 @@ impl Node {
         self.inner.joins.lock().unwrap().values().any(|j| j.devices.contains(d))
     }
 
+    /// Aparelho a quem pedi a prévia de um convite.
+    pub(super) fn preview_target(&self, d: &DeviceId) -> bool {
+        self.inner.previews.lock().unwrap().values().any(|j| j.devices.contains(d))
+    }
+
     pub(super) fn is_guest(&self, d: &DeviceId) -> bool {
         self.inner.guests.lock().unwrap().contains_key(d)
     }
@@ -143,7 +148,7 @@ impl Node {
         self.ingest(&g, vec![signed], None)?;
         let (_, av) = self.me();
         if !av.is_empty() {
-            self.guild_raw(&g, Kind::Profile { nick: self.me().0, avatar: av, code: self.my_code() })?;
+            self.guild_raw(&g, Kind::Profile { nick: self.me().0, avatar: av, code: self.guild_code(&g) })?;
         }
         self.guild_raw(&g, chan("geral", false, 0))?;
         self.guild_raw(&g, chan("avisos", false, 1))?;
@@ -212,7 +217,25 @@ impl Node {
     }
 
     fn invite_code(&self, s: &GuildState, invite: InviteId) -> String {
-        let me = self.my_code();
+        // modo relay: quem chega fala com um relay, não comigo (meu IP não vai no convite)
+        if s.relay_mode()
+            && let Some(me) = self.user_id()
+            && !s.is_relay(&me)
+        {
+            let mut relays: Vec<(DeviceId, Invite)> = s
+                .devices
+                .iter()
+                .filter(|(_, u)| s.is_relay(u))
+                .filter_map(|(d, _)| s.codes.get(d).and_then(|c| Invite::decode(c).ok()).map(|i| (*d, i)))
+                .collect();
+            let online = self.guild_relays_online(&s.id);
+            relays.sort_by_key(|(_, i)| (!i.user.is_some_and(|u| online.contains(&u)), !i.user.is_some_and(|u| s.is_owner(&u))));
+            if let Some((_, first)) = relays.first().cloned() {
+                let extra: Vec<DeviceId> = relays.iter().skip(1).map(|(d, _)| *d).take(3).collect();
+                return GuildInvite { guild: s.id, invite, name: s.name.clone(), peer: first, extra }.encode();
+            }
+        }
+        let me = self.guild_code(&s.id);
         let peer = Invite::decode(&me).expect("meu código é válido");
         // outros membros online também podem atender quem chega
         let extra: Vec<DeviceId> = self
@@ -226,6 +249,26 @@ impl Node {
             .take(3)
             .collect();
         GuildInvite { guild: s.id, invite, name: s.name.clone(), peer, extra }.encode()
+    }
+
+    /// Descrição da guilda (cartão de convite).
+    pub fn set_guild_about(&self, g: &GuildId, text: &str) -> Result<()> {
+        self.require(g, perm::MANAGE_SERVER)?;
+        self.guild_raw(g, Kind::About { text: text.trim().chars().take(300).collect() })?;
+        Ok(())
+    }
+
+    /// Modo relay (só o dono). `relays` vazio = volta ao P2P direto.
+    pub fn set_guild_network(&self, g: &GuildId, relays: &[UserId], fallback: bool) -> Result<()> {
+        let s = self.guild(g).context("guilda desconhecida")?;
+        let me = self.user_id().context("sem conta")?;
+        ensure!(s.is_owner(&me), "só o dono muda a rede da guilda");
+        ensure!(relays.len() <= 8, "no máximo 8 relays");
+        for r in relays {
+            ensure!(s.is_member(r), "relay precisa ser membro da guilda");
+        }
+        self.guild_raw(g, Kind::Network { relays: relays.iter().map(|r| *r.as_bytes()).collect(), fallback })?;
+        Ok(())
     }
 
     pub fn revoke_invite(&self, g: &GuildId, id: &InviteId) -> Result<()> {
@@ -315,7 +358,7 @@ impl Node {
         crate::proto::GuildPreview {
             name: s.name.clone(),
             icon: s.icon.clone(),
-            about: s.channels.iter().find(|c| !c.voice).map(|c| c.topic.clone()).unwrap_or_default(),
+            about: s.description(),
             members: s.members.len() as u32,
             online: online as u32,
             valid: s.invite_valid(invite, now_ms()),
@@ -350,9 +393,9 @@ impl Node {
             ensure!(!s.bans.contains_key(&me), "você está banido desta guilda");
             self.inner.store.guild_set_joined(g)?;
             let (nick, avatar) = self.me();
-            self.guild_raw(g, Kind::Join { invite: j.invite, nick: nick.clone(), code: self.my_code() })?;
+            self.guild_raw(g, Kind::Join { invite: j.invite, nick: nick.clone(), code: self.guild_code(g) })?;
             if !avatar.is_empty() {
-                self.guild_raw(g, Kind::Profile { nick, avatar, code: self.my_code() })?;
+                self.guild_raw(g, Kind::Profile { nick, avatar, code: self.guild_code(g) })?;
             }
             let s = self.guild(g).context("guilda")?;
             ensure!(s.is_member(&me), "a entrada foi recusada");
@@ -506,7 +549,7 @@ impl Node {
         let (nick, avatar) = self.me();
         for s in self.joined_states() {
             if s.is_member(&me) && s.dissolved.is_none() {
-                let _ = self.guild_raw(&s.id, Kind::Profile { nick: nick.clone(), avatar: avatar.clone(), code: self.my_code() });
+                let _ = self.guild_raw(&s.id, Kind::Profile { nick: nick.clone(), avatar: avatar.clone(), code: self.guild_code(&s.id) });
             }
         }
     }
@@ -771,7 +814,8 @@ impl Node {
                 continue;
             }
             for (d, u) in &s.devices {
-                if Some(*u) != me && s.is_member(u) && *d != self.id() {
+                // modo relay: membros comuns não discam direto uns nos outros
+                if Some(*u) != me && s.is_member(u) && *d != self.id() && self.direct_allowed(u, d) {
                     v.push(*d);
                 }
             }

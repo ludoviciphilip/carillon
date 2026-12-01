@@ -284,6 +284,18 @@ Publicar: `bash scripts/release.sh <versão> notas.txt` (a chave privada fica em
 | esconder meu IP | só o relay | +20–80 ms |
 | sem relay | só os amigos (e nada passa por terceiros) | menor, mas conecta menos |
 
+
+### Guilda pelo relay do dono
+
+O dono de uma guilda pode ligar, em **Configurações da guilda → Rede e privacidade**, o modo relay: todo o tráfego entre membros (mensagens, voz, tela, câmera, arquivos) passa pelo PC do dono e de até 8 membros que ele escolher.
+
+- Cada membro só vê o IP dos relays; membros comuns não conectam direto entre si.
+- O túnel é autenticado de ponta a ponta (cada lado assina um desafio com a chave do aparelho), então o relay não consegue se passar por ninguém.
+- Quem transmite voz ou tela manda uma cópia só por relay, e o relay distribui: salas grandes ficam mais leves para quem fala.
+- A configuração é pública: todos os membros veem o selo "Via relay" no topo e quem são os relays.
+- Se o dono liberar, a guilda volta ao P2P direto quando nenhum relay está online há 30 s; senão, espera um relay voltar.
+- Os relays veem o conteúdo da guilda (como qualquer membro). Para esconder seu IP de todo mundo, combine com "Esconder meu IP".
+
 ## Fase 1: amigos, mensagens e arquivos
 
 - Amizade por código `CAR…` (aparelho + conta + endereços + apelido). Pedido → aceitar/recusar.

@@ -93,6 +93,12 @@ pub enum Kind {
     Msg { channel: ChannelId, body: String, file: Option<FileMeta>, reply: Option<MsgId> },
     Edit { msg: MsgId, body: String },
     Delete { msg: MsgId },
+    /// Descrição da guilda (aparece no cartão de convite). v0.15.
+    About { text: String },
+    /// Modo relay (só o dono): todo o tráfego entre membros passa pelos `relays`
+    /// (contas); ninguém conecta direto em ninguém. `fallback`: sem nenhum relay online,
+    /// volta ao P2P direto. Lista vazia = guilda comum. Público para todos. v0.15.
+    Network { relays: Vec<[u8; 32]>, fallback: bool },
 }
 
 impl Kind {
@@ -249,6 +255,12 @@ pub struct GuildState {
     /// Nome de usuário na guilda (`@luisteste`): único, sem espaços nem acentos,
     /// fixo desde a primeira entrada. Calculado aqui, igual em todo PC.
     pub handles: HashMap<UserId, String>,
+    /// Descrição (vazia = usa o tópico do primeiro canal).
+    pub about: String,
+    /// Relays da guilda (vazio = P2P direto entre membros).
+    pub relays: Vec<UserId>,
+    /// Sem relay online, libera o P2P direto?
+    pub relay_fallback: bool,
 }
 
 pub enum MsgCheck {
@@ -285,7 +297,28 @@ impl GuildState {
             dissolved: None,
             audit: Vec::new(),
             handles: HashMap::new(),
+            about: String::new(),
+            relays: Vec::new(),
+            relay_fallback: false,
         }
+    }
+
+    /// A guilda está no modo relay?
+    pub fn relay_mode(&self) -> bool {
+        !self.relays.is_empty()
+    }
+
+    /// Esta conta é relay (e ainda membro)?
+    pub fn is_relay(&self, u: &UserId) -> bool {
+        self.relays.contains(u) && self.is_member(u)
+    }
+
+    /// Descrição para mostrar: a própria ou o tópico do primeiro canal de texto.
+    pub fn description(&self) -> String {
+        if !self.about.trim().is_empty() {
+            return self.about.clone();
+        }
+        self.channels.iter().find(|c| !c.voice).map(|c| c.topic.clone()).unwrap_or_default()
     }
 
     fn assign_handle(&mut self, u: UserId, nick: &str) {
@@ -704,6 +737,38 @@ impl GuildState {
                 }
                 self.dissolved = Some(ts);
                 self.log(ts, u, "dissolveu a guilda".into());
+                true
+            }
+            Kind::About { text } => {
+                if !self.can(&u, perm::MANAGE_SERVER) {
+                    return false;
+                }
+                self.about = clip(text, 300);
+                self.log(ts, u, "mudou a descrição da guilda".into());
+                true
+            }
+            Kind::Network { relays, fallback } => {
+                if !self.is_owner(&u) || relays.len() > 8 {
+                    return false;
+                }
+                let mut v: Vec<UserId> = relays.iter().filter_map(|b| PublicKey::from_bytes(b).ok()).collect();
+                v.dedup();
+                let was = self.relay_mode();
+                self.relays = v;
+                self.relay_fallback = *fallback;
+                let text = match (was, self.relay_mode()) {
+                    (_, true) => {
+                        let names: Vec<String> = self.relays.iter().map(|r| self.name_of(r)).collect();
+                        format!(
+                            "pôs a guilda no modo relay (passa por: {}; P2P direto {})",
+                            names.join(", "),
+                            if *fallback { "liberado se nenhum estiver online" } else { "nunca" }
+                        )
+                    }
+                    (true, false) => "voltou a guilda para o P2P direto".into(),
+                    (false, false) => return true,
+                };
+                self.log(ts, u, text);
                 true
             }
         }

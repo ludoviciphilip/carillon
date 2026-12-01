@@ -13,6 +13,7 @@ pub mod code;
 pub mod dbkey;
 pub mod guild;
 pub mod identity;
+mod link;
 pub mod node;
 pub mod proto;
 pub mod release;

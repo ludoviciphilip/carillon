@@ -86,7 +86,7 @@ pub struct SendReport {
     pub watchers: usize,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct FrameHdr {
     seq: u32,
     /// Quadro de que este depende (None = quadro-chave).
@@ -269,7 +269,9 @@ impl Node {
         self.media().watchers.iter().any(|((_, k), w)| *k == kind && w.need_key)
     }
 
-    /// Manda um quadro codificado para quem está assistindo.
+    /// Manda um quadro codificado para quem está assistindo. Espectadores por túnel do
+    /// mesmo relay com o mesmo cabeçalho recebem por UM stream (o relay copia): é isso
+    /// que deixa a tela caber em salas grandes.
     pub fn media_send(&self, kind: MediaKind, seq: u32, key: bool, data: Vec<u8>) -> SendReport {
         let sessions = self.inner.sessions.lock().unwrap().clone();
         let mut m = self.media();
@@ -277,6 +279,8 @@ impl Node {
         let data = bytes::Bytes::from(data);
         let mut rep = SendReport::default();
         m.watchers.retain(|(d, _), _| sessions.get(d).is_some_and(|s| s.alive()));
+        // (relay ou o próprio aparelho, cabeçalho) → destinos
+        let mut groups: Vec<(Option<DeviceId>, FrameHdr, Vec<(Session, Arc<AtomicUsize>)>)> = Vec::new();
         for ((dev, k), w) in m.watchers.iter_mut() {
             if *k != kind {
                 continue;
@@ -299,13 +303,35 @@ impl Node {
                 w.need_key = false;
             }
             let Some(s) = sessions.get(dev).cloned() else { continue };
-            let inflight = w.inflight.clone();
-            inflight.fetch_add(1, Ordering::Relaxed);
+            let relay = match &s.conn {
+                crate::link::Link::Tunnel(t) => Some(t.relay_device),
+                crate::link::Link::Direct(_) => None,
+            };
+            match groups.iter_mut().find(|(r, h, _)| relay.is_some() && *r == relay && *h == hdr) {
+                Some(g) => g.2.push((s, w.inflight.clone())),
+                None => groups.push((relay, hdr, vec![(s, w.inflight.clone())])),
+            }
+        }
+        for (relay, hdr, targets) in groups {
+            for (_, inflight) in &targets {
+                inflight.fetch_add(1, Ordering::Relaxed);
+            }
             let data = data.clone();
             let (rid, tag) = (room.id(), kind.tag());
             self.inner.rt.spawn(async move {
                 let r = async {
-                    let mut st = s.conn.open_uni().await?;
+                    let mut st = if relay.is_some() && targets.len() > 1 {
+                        let crate::link::Link::Tunnel(t) = &targets[0].0.conn else { unreachable!() };
+                        let mut st = t.relay.open_uni().await?;
+                        let mut h = vec![crate::link::MULTI_STREAM, targets.len().min(255) as u8];
+                        for (s, _) in targets.iter().take(255) {
+                            h.extend_from_slice(s.device.as_bytes());
+                        }
+                        st.write_all(&h).await?;
+                        st
+                    } else {
+                        targets[0].0.conn.open_uni().await?
+                    };
                     let h = postcard::to_stdvec(&hdr)?;
                     let mut head = Vec::with_capacity(16 + h.len());
                     head.push(tag);
@@ -322,7 +348,9 @@ impl Node {
                 if let Err(e) = r {
                     debug!("quadro de vídeo: {e:#}");
                 }
-                inflight.fetch_sub(1, Ordering::Relaxed);
+                for (_, inflight) in &targets {
+                    inflight.fetch_sub(1, Ordering::Relaxed);
+                }
             });
         }
         rep
@@ -338,13 +366,14 @@ impl Node {
         d.extend_from_slice(&room.id());
         d.extend_from_slice(packet);
         let d = bytes::Bytes::from(d);
-        for (dev, _) in m.watchers.keys().filter(|(_, k)| *k == MediaKind::Screen) {
-            if let Some(s) = sessions.get(dev)
-                && s.alive()
-            {
-                let _ = s.conn.send_datagram(d.clone());
-            }
-        }
+        let live: Vec<Session> = m
+            .watchers
+            .keys()
+            .filter(|(_, k)| *k == MediaKind::Screen)
+            .filter_map(|(dev, _)| sessions.get(dev).filter(|s| s.alive()).cloned())
+            .collect();
+        drop(m);
+        self.send_datagram_many(&live, d);
     }
 
     // ------------------------------------------------------------ assistir
@@ -439,6 +468,19 @@ impl Node {
                         let kind = match recv.read_u8().await? {
                             STREAM_SCREEN => MediaKind::Screen,
                             STREAM_CAMERA => MediaKind::Camera,
+                            // túneis do modo relay
+                            crate::link::TO => {
+                                n.relay_uni(sess.device, false, recv);
+                                return anyhow::Ok(());
+                            }
+                            crate::link::MULTI_STREAM => {
+                                n.relay_uni(sess.device, true, recv);
+                                return anyhow::Ok(());
+                            }
+                            crate::link::FROM => {
+                                n.tunnel_uni(sess.device, recv);
+                                return anyhow::Ok(());
+                            }
                             _ => return anyhow::Ok(()),
                         };
                         let mut rid = [0u8; 8];

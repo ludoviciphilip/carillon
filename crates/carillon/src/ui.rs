@@ -31,6 +31,7 @@ icons! {
     send => "send", paperclip => "paperclip", settings => "settings", users => "users",
     user_plus => "user-plus", x => "x", check => "check", check_check => "check-check",
     reply => "reply", text_select => "text-select",
+    radio_tower => "radio-tower",
     copy => "copy", download => "download", file => "file", hash => "hash", bell => "bell",
     message => "message-circle", plus => "plus", trash => "trash-2", image => "image",
     search => "search", volume => "volume-2", pencil => "pencil",

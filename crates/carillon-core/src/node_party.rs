@@ -249,7 +249,7 @@ impl Node {
             return;
         }
         // metade da ida e volta: o estado chegou "atrasado"
-        let latency = s.conn.paths().iter().find(|p| p.is_selected()).map(|p| p.rtt() / 2).unwrap_or_default();
+        let latency = s.conn.rtt().map(|r| r / 2).unwrap_or_default();
         let by = UserId::from_bytes(&by).unwrap_or(s.user);
         let adopted = {
             let mut st = self.inner.party.lock().unwrap();

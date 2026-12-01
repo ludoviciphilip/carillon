@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr,
-    endpoint::{Connection, RecvStream, SendStream, presets},
+    endpoint::{RecvStream, SendStream, presets},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -36,6 +36,8 @@ use crate::{
 
 #[path = "node_guild.rs"]
 mod node_guild;
+#[path = "node_relay.rs"]
+mod node_relay;
 #[path = "node_voice.rs"]
 mod node_voice;
 pub use node_voice::{Participant, Room, VoiceSink, VoiceState};
@@ -116,7 +118,8 @@ pub enum Event {
 
 #[derive(Clone)]
 struct Session {
-    conn: Connection,
+    /// Conexão direta ou túnel por um relay de guilda.
+    conn: crate::link::Link,
     tx: mpsc::UnboundedSender<Wire>,
     initiator: EndpointId,
     since: Instant,
@@ -128,7 +131,7 @@ struct Session {
 
 impl Session {
     fn alive(&self) -> bool {
-        self.conn.close_reason().is_none() && !self.tx.is_closed()
+        self.conn.alive() && !self.tx.is_closed()
     }
 }
 
@@ -137,6 +140,8 @@ struct Inner {
     key: SecretKey,
     guilds: Mutex<HashMap<crate::guild::GuildId, Arc<crate::guild::GuildState>>>,
     joins: Mutex<HashMap<crate::guild::GuildId, node_guild::PendingJoin>>,
+    /// Túneis e pares do modo relay das guildas.
+    relay: Mutex<node_relay::RelayState>,
     /// Prévias de convites vistos no chat (cartão com ícone, descrição, botão Entrar).
     previews: Mutex<HashMap<crate::guild::GuildId, node_guild::PreviewJob>>,
     /// Aparelhos de fora que apresentaram convite válido.
@@ -286,6 +291,7 @@ impl Node {
                 key: device_key,
                 guilds: Default::default(),
                 joins: Default::default(),
+                relay: Default::default(),
                 previews: Default::default(),
                 guests: Default::default(),
                 gtyping_sent: Default::default(),
@@ -490,16 +496,14 @@ impl Node {
     /// Caminho atual com o amigo (aparelho mais recente): (direto?, RTT).
     pub fn path_info(&self, user: &UserId) -> Option<(bool, Duration)> {
         let s = self.sessions_of(user).into_iter().max_by_key(|s| s.since)?;
-        let paths = s.conn.paths();
-        let p = paths.iter().find(|p| p.is_selected())?;
-        Some((p.is_ip(), p.rtt()))
+        Some((s.conn.is_ip(), s.conn.rtt()?))
     }
 
     /// IPs (caminhos diretos) que conheço de um contato. Para testes e diagnóstico.
     pub fn remote_ips(&self, user: &UserId) -> Vec<String> {
         self.sessions_of(user)
             .into_iter()
-            .flat_map(|s| s.conn.paths().iter().filter(|p| p.is_ip()).map(|p| format!("{:?}", p.remote_addr())).collect::<Vec<_>>())
+            .flat_map(|s| s.conn.remote_ips())
             .collect()
     }
 
@@ -666,7 +670,7 @@ impl Node {
             let conn = s.conn.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                conn.close(0u32.into(), b"removido");
+                conn.close(0, b"removido");
             });
         }
         Ok(())
@@ -868,7 +872,7 @@ impl Node {
         let me = self.id();
         let n = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = n.run_session(conn, send, recv, me).await {
+            if let Err(e) = n.run_session(crate::link::Link::Direct(conn), send, recv, me).await {
                 debug!(device = %device.fmt_short(), "sessão terminou: {e:#}");
             }
         });
@@ -884,6 +888,7 @@ impl Node {
             if n % 3 == 0 {
                 self.guild_resync();
             }
+            self.relay_tick();
             if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
@@ -949,7 +954,7 @@ impl Node {
                 };
                 match recv.read_u8().await {
                     Ok(STREAM_CONTROL) => {
-                        if let Err(e) = n.run_session(conn, send, recv, peer).await {
+                        if let Err(e) = n.run_session(crate::link::Link::Direct(conn), send, recv, peer).await {
                             debug!(device = %peer.fmt_short(), "sessão terminou: {e:#}");
                         }
                     }
@@ -999,20 +1004,19 @@ impl Node {
             }
         }
         if let Some(old) = map.get(&device) {
-            old.conn.close(2u32.into(), b"substituida");
+            old.conn.close(2, b"substituida");
         }
         map.insert(device, sess.clone());
         true
     }
 
-    async fn run_session(
-        &self,
-        conn: Connection,
-        mut send: SendStream,
-        mut recv: RecvStream,
-        initiator: EndpointId,
-    ) -> Result<()> {
+    async fn run_session<W, R>(&self, conn: crate::link::Link, mut send: W, mut recv: R, initiator: EndpointId) -> Result<()>
+    where
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+        R: tokio::io::AsyncRead + Unpin + Send,
+    {
         let device = conn.remote_id();
+        let tunnel = conn.is_tunnel();
         let account = self.inner.account.lock().unwrap().clone().context("sem conta")?;
         let my_user = account.user();
         let (nick, avatar) = self.me();
@@ -1022,14 +1026,15 @@ impl Node {
                 version: PROTO_VERSION,
                 nick,
                 avatar,
-                code: self.my_code(),
+                // pelo túnel o outro lado não pode saber meu IP
+                code: if tunnel { self.my_private_code() } else { self.my_code() },
                 cert: account.cert.clone(),
                 revocation: account.revocation.clone(),
                 nonce: self.inner.nonce,
             },
         )
         .await?;
-        let hello = tokio::time::timeout(Duration::from_secs(15), read_frame::<Wire>(&mut recv))
+        let hello = tokio::time::timeout(Duration::from_secs(15), read_frame::<Wire, _>(&mut recv))
             .await
             .map_err(|_| anyhow!("sem hello"))??;
         let Some(Wire::Hello {
@@ -1048,8 +1053,35 @@ impl Node {
         // --- quem é: o certificado precisa ser deste aparelho e válido
         let (user, cert_dev) = cert.verify()?;
         ensure!(cert_dev == device, "certificado de outro aparelho");
+        // pelo túnel não há TLS de ponta a ponta: o outro lado prova que tem a chave do
+        // aparelho assinando um desafio novo (senão o relay poderia se passar por ele)
+        if tunnel {
+            let mine: [u8; 32] = rand::random();
+            write_frame(&mut send, &Wire::TunnelChallenge { c: mine }).await?;
+            let theirs = match tokio::time::timeout(Duration::from_secs(15), read_frame::<Wire, _>(&mut recv)).await {
+                Ok(Ok(Some(Wire::TunnelChallenge { c }))) => c,
+                _ => bail!("túnel sem desafio"),
+            };
+            let sig = self.inner.key.sign(&crate::link::auth_msg(&theirs, &self.id(), &device));
+            write_frame(&mut send, &Wire::TunnelAuth { sig: sig.to_bytes().to_vec() }).await?;
+            let ok = match tokio::time::timeout(Duration::from_secs(15), read_frame::<Wire, _>(&mut recv)).await {
+                Ok(Ok(Some(Wire::TunnelAuth { sig }))) => <[u8; 64]>::try_from(sig.as_slice())
+                    .ok()
+                    .map(|b| iroh::Signature::from_bytes(&b))
+                    .is_some_and(|sig| device.verify(&crate::link::auth_msg(&mine, &device, &self.id()), &sig).is_ok()),
+                _ => false,
+            };
+            if !ok {
+                conn.close(6, b"tunel sem prova");
+                bail!("o aparelho do outro lado do túnel não provou quem é");
+            }
+        } else if !self.direct_allowed(&user, &device) {
+            // só temos guildas no modo relay em comum: nada de conexão direta (IP)
+            conn.close(7, b"use o relay");
+            bail!("conexão direta recusada: guilda no modo relay");
+        }
         if user == my_user {
-            conn.close(4u32.into(), b"mesma conta");
+            conn.close(4, b"mesma conta");
             bail!("outro aparelho da mesma conta (ainda sem sincronização)");
         }
         let st = &self.inner.store;
@@ -1057,7 +1089,7 @@ impl Node {
             && let Some(u) = d.user
             && u != user
         {
-            conn.close(4u32.into(), b"conta trocada");
+            conn.close(4, b"conta trocada");
             bail!("aparelho conhecido apareceu com outra conta");
         }
         // amizade antiga (fase 1, chave = aparelho) vira da conta
@@ -1071,7 +1103,7 @@ impl Node {
             st.set_not_before(&user, r.not_before)?;
         }
         if cert.issued_at < st.not_before(&user)? {
-            conn.close(5u32.into(), b"aparelho revogado");
+            conn.close(5, b"aparelho revogado");
             let nick = self.friend(&user).map(|f| f.nick).unwrap_or_default();
             self.emit(Event::Security(format!(
                 "Um aparelho revogado de {nick} tentou se conectar e foi recusado."
@@ -1106,7 +1138,7 @@ impl Node {
             issued_at: cert.issued_at,
         };
         if !self.register(&sess) {
-            conn.close(2u32.into(), b"duplicada");
+            conn.close(2, b"duplicada");
             return Ok(());
         }
         // escritor
@@ -1116,7 +1148,7 @@ impl Node {
                     break;
                 }
             }
-            let _ = send.finish();
+            let _ = send.shutdown().await;
         });
 
         if state.is_some() {
@@ -1143,13 +1175,19 @@ impl Node {
             let conn = conn.clone();
             tokio::spawn(async move {
                 while let Ok((send, mut recv)) = conn.accept_bi().await {
-                    if let Ok(STREAM_FILE) = recv.read_u8().await {
-                        let n = n.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = n.serve_file(user, send, recv).await {
-                                debug!("envio de arquivo falhou: {e:#}");
-                            }
-                        });
+                    match recv.read_u8().await {
+                        Ok(STREAM_FILE) => {
+                            let n = n.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = n.serve_file(user, send, recv).await {
+                                    debug!("envio de arquivo falhou: {e:#}");
+                                }
+                            });
+                        }
+                        // túnel: no relay, repassa; no membro, entrega à sessão do túnel
+                        Ok(crate::link::TO) => n.relay_bi(device, send, recv),
+                        Ok(crate::link::FROM) => n.tunnel_bi(device, send, recv),
+                        _ => {}
                     }
                 }
             });
@@ -1192,9 +1230,10 @@ impl Node {
                 false
             }
         };
-        conn.close(0u32.into(), b"fim");
+        conn.close(0, b"fim");
         self.inner.guests.lock().unwrap().remove(&device);
         if removed {
+            self.relay_session_end(&device);
             self.voice_session_end(&device);
             self.screen_session_end(&device);
             let _ = st.touch_seen(&user);
@@ -1280,7 +1319,7 @@ impl Node {
                     self.emit(Event::FriendsChanged);
                     self.emit(Event::Presence { peer, online: false });
                 }
-                s.conn.close(0u32.into(), b"removido");
+                s.conn.close(0, b"removido");
             }
             Wire::Profile { nick, avatar } => {
                 if state.is_some() {
@@ -1314,7 +1353,7 @@ impl Node {
                         .cloned()
                         .collect();
                     for o in stale {
-                        o.conn.close(5u32.into(), b"aparelho revogado");
+                        o.conn.close(5, b"aparelho revogado");
                     }
                 }
             }
@@ -1442,6 +1481,13 @@ impl Node {
             | Wire::GuildPreviewReq { .. }
             | Wire::GuildPreview { .. }
             | Wire::GuildTyping { .. }) => self.handle_guild(w, s),
+            w @ (Wire::TunnelOpen { .. }
+            | Wire::TunnelSend { .. }
+            | Wire::TunnelClose { .. }
+            | Wire::TunnelIncoming { .. }
+            | Wire::TunnelRecv { .. }
+            | Wire::TunnelClosed { .. }) => self.handle_relay(w, s),
+            Wire::TunnelChallenge { .. } | Wire::TunnelAuth { .. } => {}
             w @ (Wire::Voice(_) | Wire::CallDecline { .. }) => self.handle_voice(w, s),
             w @ (Wire::ScreenLive { .. }
             | Wire::ScreenWatch { .. }
