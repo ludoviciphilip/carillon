@@ -81,6 +81,10 @@ pub fn screen_audio_key(u: &EndpointId) -> [u8; 32] {
 #[derive(Default)]
 pub struct ScreenUi {
     pub sharer: Option<Arc<Sharer>>,
+    /// Transmissão atual ainda valendo? O codificador roda em outra thread e pode estar no
+    /// meio de um quadro quando a pessoa clica em parar: sem esta trava ele anunciava
+    /// "ao vivo" de novo logo depois do `screen_stop` (o selo ficava preso).
+    pub share_live: Arc<parking_lot::Mutex<bool>>,
     pub picking: bool,
     pub choosing: bool,
     pub quality: usize,
@@ -171,6 +175,7 @@ impl App {
     }
 
     pub(crate) fn stop_sharing(&mut self) {
+        *self.sc.share_live.lock() = false;
         if let Some(s) = self.sc.sharer.take() {
             s.stop();
         }
@@ -381,9 +386,15 @@ impl App {
                 let _ = n.set_setting("screen.quality", Some(&self.sc.quality.to_string()));
                 let q = Quality::PRESETS[self.sc.quality];
                 let n2 = n.clone();
+                let live = Arc::new(parking_lot::Mutex::new(true));
+                self.sc.share_live = live.clone();
                 return Task::future(async move {
                     let r = tokio::task::spawn_blocking(move || {
                         Sharer::start(source(), q, move |e| {
+                            let live = live.lock();
+                            if !*live {
+                                return Feedback::default();
+                            }
                             if n2.screen_sharing().is_none() {
                                 // primeira imagem: agora sabemos o tamanho de verdade
                                 let _ = n2.screen_start(ScreenInfo { width: e.width, height: e.height, fps: q.fps as u8 });

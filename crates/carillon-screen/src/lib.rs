@@ -70,6 +70,9 @@ pub enum Source {
     /// Tela de teste PARADA: entrega uma imagem e depois nada (como o Windows faz quando
     /// nada muda na tela).
     TestStatic { width: u32, height: u32 },
+    /// "Jogo" de teste: cena com textura inteira andando rápido (câmera girando com o
+    /// mouse): o pior caso para o codificador.
+    TestGame { width: u32, height: u32 },
 }
 
 impl Source {
@@ -124,6 +127,7 @@ pub fn capture(source: Source, max_fps: u32, on_frame: FrameFn) -> Result<Captur
         Source::TestPattern { width, height } => test_pattern(width as usize, height as usize, false, on_frame, stop.clone(), ended.clone()),
         Source::TestCamera => test_pattern(1280, 720, true, on_frame, stop.clone(), ended.clone()),
         Source::TestStatic { width, height } => test_static(width as usize, height as usize, on_frame, stop.clone(), ended.clone()),
+        Source::TestGame { width, height } => test_game(width as usize, height as usize, on_frame, stop.clone(), ended.clone()),
         Source::System => system(max_fps.max(1), on_frame, stop.clone(), ended.clone())?,
         Source::Camera(name) => camera::capture(name, 1280, 720, max_fps.max(1), on_frame, stop.clone(), ended.clone())?,
     }
@@ -146,6 +150,52 @@ fn system(_: u32, _: FrameFn, _: Arc<AtomicBool>, _: Arc<AtomicBool>) -> Result<
 }
 
 /// Tela parada: uma imagem só e depois silêncio até parar.
+fn test_game(w: usize, h: usize, mut f: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) {
+    thread::spawn(move || {
+        // textura "de mundo" com detalhe fino (grama, pedras) que gira 25 px por quadro
+        let tw = w * 3;
+        let mut seed = 0x9E3779B9u32;
+        let mut tex = vec![0u8; tw * h * 3];
+        for y in 0..h {
+            for x in 0..tw {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                let n = (seed & 63) as i32;
+                let sky = y < h / 3;
+                let base = if sky { (90, 140, 200) } else if ((x / 97) + (y / 61)) % 3 == 0 { (110, 100, 80) } else { (60, 120, 50) };
+                let i = (y * tw + x) * 3;
+                tex[i] = (base.0 + n - 32).clamp(0, 255) as u8;
+                tex[i + 1] = (base.1 + n - 32).clamp(0, 255) as u8;
+                tex[i + 2] = (base.2 + n - 32).clamp(0, 255) as u8;
+            }
+        }
+        let mut buf = vec![0u8; w * h * 4];
+        let start = Instant::now();
+        let mut n = 0usize;
+        while !stop.load(Ordering::Relaxed) {
+            let off = n * 25;
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * tw + (x + off) % tw) * 3;
+                    let p = &mut buf[(y * w + x) * 4..(y * w + x) * 4 + 4];
+                    p[0] = tex[i + 2];
+                    p[1] = tex[i + 1];
+                    p[2] = tex[i];
+                    p[3] = 255;
+                }
+            }
+            f(RawFrame { width: w, height: h, stride: w * 4, order: Order::Bgra, data: &buf });
+            n += 1;
+            let next = start + Duration::from_micros(n as u64 * 1_000_000 / 60);
+            if let Some(d) = next.checked_duration_since(Instant::now()) {
+                thread::sleep(d);
+            }
+        }
+        ended.store(true, Ordering::Relaxed);
+    });
+}
+
 fn test_static(w: usize, h: usize, mut f: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) {
     thread::spawn(move || {
         let buf: Vec<u8> = (0..w * h).flat_map(|i| [(i % 200) as u8, 60, 120, 255]).collect();
@@ -444,14 +494,18 @@ impl Drop for Sharer {
     }
 }
 
-fn new_encoder(q: Quality, cam: bool, bitrate: u32) -> Result<Encoder> {
+fn new_encoder(q: Quality, cam: bool, bitrate: u32, motion: bool) -> Result<Encoder> {
     let cfg = EncoderConfig::new()
         .bitrate(BitRate::from_bps(bitrate))
         .max_frame_rate(FrameRate::from_hz(q.fps as f32))
-        .usage_type(if cam { UsageType::CameraVideoRealTime } else { UsageType::ScreenContentRealTime })
+        // tela parada/texto: modo de tela (nítido). Jogo/vídeo (tudo mudando): modo de câmera
+        // sem detector de cena — o de tela vira quase tudo quadro inteiro e, para caber na
+        // taxa de bits, pula quase todos (jogo caía para 2–3 fps)
+        .usage_type(if cam || motion { UsageType::CameraVideoRealTime } else { UsageType::ScreenContentRealTime })
         .rate_control_mode(RateControlMode::Bitrate)
         .complexity(Complexity::Low)
         .num_threads(2)
+        .scene_change_detect(!motion)
         .skip_frames(true)
         .adaptive_quantization(false)
         .background_detection(false);
@@ -462,7 +516,11 @@ fn encode_loop(sh: Arc<Shared>, q: Quality, cam: bool, mut out: impl FnMut(Encod
     let target_iv = 1_000_000 / q.fps as u64;
     let max_bitrate = if cam { q.camera_bitrate() } else { q.bitrate() };
     let mut bitrate = max_bitrate;
-    let mut enc = match new_encoder(q, cam, bitrate) {
+    // modo "movimento" (jogo, vídeo): decidido pela proporção de quadros que o codificador pula
+    let mut motion = false;
+    let mut motion_since = Instant::now();
+    let (mut mwin, mut fed, mut made, mut made_bytes) = (Instant::now(), 0u32, 0u32, 0usize);
+    let mut enc = match new_encoder(q, cam, bitrate, motion) {
         Ok(e) => e,
         Err(e) => {
             tracing::warn!("codificador H.264: {e:#}");
@@ -502,12 +560,39 @@ fn encode_loop(sh: Arc<Shared>, q: Quality, cam: bool, mut out: impl FnMut(Encod
         }
         let ts = openh264::Timestamp::from_millis(start.elapsed().as_millis() as u64);
         let (w, h) = yuv.dimensions();
-        let res = enc.encode_at(yuv, ts);
-        let (data, key) = match res {
-            Ok(bs) => {
-                let key = matches!(bs.frame_type(), FrameType::IDR | FrameType::I);
-                (bs.to_vec(), key)
+        let res = enc
+            .encode_at(yuv, ts)
+            .map(|bs| (bs.to_vec(), matches!(bs.frame_type(), FrameType::IDR | FrameType::I)));
+        if !cam {
+            fed += 1;
+            if let Ok((d, _)) = &res
+                && !d.is_empty()
+            {
+                made += 1;
+                made_bytes += d.len();
             }
+            if mwin.elapsed() > Duration::from_secs(if motion { 2 } else { 1 }) {
+                let skip = fed >= 6 && (made as f32) < fed as f32 * 0.6;
+                // calmo: quadros bem menores que o orçamento por quadro
+                let budget = (bitrate / 8 / q.fps.max(1)) as usize;
+                let calm = made > 0 && made_bytes / (made as usize) < budget / 5;
+                let flip = if !motion { skip } else { calm && motion_since.elapsed() > Duration::from_secs(8) };
+                if flip {
+                    motion = !motion;
+                    motion_since = Instant::now();
+                    tracing::info!(motion, fed, made, "tela: modo do codificador");
+                    if let Ok(e) = new_encoder(q, cam, bitrate, motion) {
+                        enc = e;
+                    }
+                }
+                (mwin, fed, made, made_bytes) = (Instant::now(), 0, 0, 0);
+                if flip {
+                    continue;
+                }
+            }
+        }
+        let (data, key) = match res {
+            Ok(x) => x,
             Err(e) => {
                 tracing::warn!("codificar quadro: {e:#}");
                 continue;
@@ -536,7 +621,7 @@ fn encode_loop(sh: Arc<Shared>, q: Quality, cam: bool, mut out: impl FnMut(Encod
                 bitrate = (bitrate * 7 / 10).max(600_000);
                 last_change = Instant::now();
                 congest_count = 0;
-                if let Ok(e) = new_encoder(q, cam, bitrate) {
+                if let Ok(e) = new_encoder(q, cam, bitrate, motion) {
                     enc = e;
                 }
             }
@@ -547,7 +632,7 @@ fn encode_loop(sh: Arc<Shared>, q: Quality, cam: bool, mut out: impl FnMut(Encod
             } else if bitrate < max_bitrate && last_change.elapsed() > Duration::from_secs(6) {
                 bitrate = (bitrate * 5 / 4).min(max_bitrate);
                 last_change = Instant::now();
-                if let Ok(e) = new_encoder(q, cam, bitrate) {
+                if let Ok(e) = new_encoder(q, cam, bitrate, motion) {
                     enc = e;
                 }
             }
@@ -703,6 +788,33 @@ mod tests {
         assert!(px[0] > 30 && px[2] > 30, "pixel {px:?}");
         assert!(s.thumbnail().is_some());
         assert!(s.thumbnail().is_none(), "só entrega miniatura nova");
+    }
+
+    /// Jogo (tela inteira mudando a cada quadro): o fps não pode despencar.
+    #[test]
+    fn jogo_mantem_o_fps() {
+        let got = Arc::new(Mutex::new(Vec::<(Instant, bool, usize)>::new()));
+        let g2 = got.clone();
+        let s = Sharer::start(Source::TestGame { width: 1920, height: 1080 }, Quality { height: 1080, fps: 30 }, move |e| {
+            g2.lock().push((Instant::now(), e.key, e.data.len()));
+            Feedback::default()
+        })
+        .unwrap();
+        thread::sleep(Duration::from_secs(6));
+        s.stop();
+        let got = got.lock().clone();
+        let t0 = got.first().unwrap().0;
+        let mut per_s = [0u32; 6];
+        for (t, _, _) in &got {
+            let i = t.duration_since(t0).as_secs() as usize;
+            if i < 6 {
+                per_s[i] += 1;
+            }
+        }
+        let kb: usize = got.iter().map(|g| g.2).sum::<usize>() / 1024;
+        eprintln!("quadros por segundo: {per_s:?}; {} KB no total; chaves {}", kb, got.iter().filter(|g| g.1).count());
+        // os 2 primeiros segundos ainda estão no modo de tela (até detectar o movimento)
+        assert!(per_s[3..6].iter().all(|n| *n >= 20), "fps despencou: {per_s:?}");
     }
 
     /// Tela parada (o Windows não manda imagem nova): quem entra depois pede um quadro-chave
