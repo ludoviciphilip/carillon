@@ -45,6 +45,8 @@ pub struct MsgExtras {
     pub invites: HashMap<GuildId, (GuildPreview, Option<image::Handle>)>,
     /// Menu do botão direito aberto: mensagem e onde.
     pub menu: Option<(MsgId, Point)>,
+    /// Foto aberta em tamanho grande: caminho, imagem inteira, largura, altura.
+    pub viewer: Option<(String, image::Handle, f32, f32)>,
 }
 
 #[derive(Debug, Clone)]
@@ -52,12 +54,15 @@ pub enum XMsg {
     Reply(Option<MsgId>),
     Select(Option<MsgId>),
     SelectAction(text_editor::Action),
-    CopySelection,
     Join(String),
     OpenGuild(GuildId),
     Test(String),
     /// Abre (Some) ou fecha o menu do botão direito.
     Menu(Option<MsgId>),
+    /// O mouse entrou numa mensagem (deixa o texto dela selecionável).
+    Hovered(Option<MsgId>),
+    /// Abre (Some) ou fecha a foto em tamanho grande.
+    ViewImage(Option<String>),
     /// Item do menu: fecha e executa.
     Do(Box<Msg>),
 }
@@ -117,19 +122,32 @@ impl App {
                     Some((id, text_editor::Content::with_text(&body)))
                 });
             }
+            XMsg::Hovered(id) => {
+                // o texto fica selecionável quando o mouse passa por cima; uma seleção feita
+                // (com texto marcado) fica até a próxima
+                let keep = self.x.selecting.as_ref().is_some_and(|(sid, c)| Some(*sid) == id || c.selection().is_some());
+                if !keep && let Some(id) = id {
+                    self.x.selecting = self.message_body(&id).filter(|b| !b.is_empty()).map(|b| (id, text_editor::Content::with_text(&b)));
+                }
+            }
+            XMsg::ViewImage(p) => {
+                self.x.menu = None;
+                self.x.viewer = p.map(|p| {
+                    let (w, h) = ::image::image_dimensions(&p).map(|(w, h)| (w as f32, h as f32)).unwrap_or((800.0, 600.0));
+                    let h0 = image::Handle::from_path(&p);
+                    (p, h0, w, h)
+                });
+            }
             XMsg::SelectAction(a) => {
+                // a roda do mouse em cima do texto rola a conversa, não o texto
+                if let text_editor::Action::Scroll { lines } = a {
+                    return iced::widget::operation::scroll_by(crate::MSG_LOG, iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: lines as f32 * 15.0 });
+                }
                 // só seleção/navegação: o texto não pode ser editado
                 if let Some((_, c)) = &mut self.x.selecting
                     && !a.is_edit()
                 {
                     c.perform(a);
-                }
-            }
-            XMsg::CopySelection => {
-                if let Some((id, c)) = &self.x.selecting {
-                    let t = c.selection().or_else(|| self.message_body(id)).unwrap_or_default();
-                    self.toast("Copiado");
-                    return iced::clipboard::write(t);
                 }
             }
             XMsg::Join(code) => {
@@ -190,9 +208,19 @@ impl App {
         }
         // aplicados na hora (antes do 1º quadro): a janela de teste fica num espaço de
         // trabalho escondido e o Wayland não redesenha depois, então a foto não mudaria
+        if v.ends_with("-image") {
+            let p = self.messages.iter().rev().chain(std::iter::empty()).find_map(|m| m.file_path.clone().filter(|p| self.media.contains_key(p)))
+                .or_else(|| self.gmessages.iter().rev().find_map(|m| m.file_path.clone().filter(|p| self.media.contains_key(p))));
+            return self.update_extras(XMsg::ViewImage(p));
+        }
         if v.ends_with("-menu") {
-            set_cursor(Point::new(420.0, 160.0));
+            let (_, h) = unpack(WIN.load(Ordering::Relaxed));
+            set_cursor(Point::new(420.0, if h > 0.0 { h - 120.0 } else { 600.0 }));
             return self.update_extras(XMsg::Menu(Some(id)));
+        }
+        if v.ends_with("-scroll") {
+            let t = self.update_extras(XMsg::Select(Some(id)));
+            return Task::batch([t, self.update_extras(XMsg::SelectAction(text_editor::Action::Scroll { lines: -20 }))]);
         }
         if v.ends_with("-select") {
             let any = self.messages.iter().rev().find(|m| !m.body.is_empty()).map(|m| m.id).or_else(|| self.gmessages.iter().rev().find(|m| !m.body.is_empty()).map(|m| m.id));
@@ -203,11 +231,58 @@ impl App {
 
     /// Texto de uma mensagem da conversa aberta.
     fn message_body(&self, id: &MsgId) -> Option<String> {
-        self.messages
-            .iter()
-            .find(|m| m.id == *id)
-            .map(|m| m.body.clone())
-            .or_else(|| self.gmessages.iter().find(|m| m.id == *id).map(|m| m.body.clone()))
+        if let Some(m) = self.messages.iter().find(|m| m.id == *id) {
+            return Some(without_invites(&m.body).unwrap_or_else(|| m.body.clone()));
+        }
+        let m = self.gmessages.iter().find(|m| m.id == *id)?;
+        let body = without_invites(&m.body).unwrap_or_else(|| m.body.clone());
+        // menções aparecem como @apelido, igual ao texto normal
+        let Some(View::Channel(g, _)) = self.view else { return Some(body) };
+        let Some(s) = self.node.as_ref().and_then(|n| n.guild(&g)) else { return Some(body) };
+        let mut out = String::new();
+        let mut last = 0;
+        for (a, b, u) in s.mentions(&body) {
+            out.push_str(&body[last..a]);
+            out.push_str(&format!("@{}", s.name_of(&u)));
+            last = b;
+        }
+        out.push_str(&body[last..]);
+        Some(out)
+    }
+
+    /// Foto em tamanho grande, por cima de tudo (clique fora ou Esc fecha).
+    pub(crate) fn image_viewer(&self) -> Option<Element<'_, Msg>> {
+        let (p, h, iw, ih) = self.x.viewer.as_ref()?;
+        let (ww, wh) = unpack(WIN.load(Ordering::Relaxed));
+        let (ww, wh) = if ww > 0.0 { (ww, wh) } else { (1180.0, 760.0) };
+        let s = (ww * 0.85 / iw).min((wh * 0.78) / ih).min(2.0);
+        let (w, hh) = (iw * s, ih * s);
+        let still = self.media.get(p).map(|x| x.0.clone()).unwrap_or_else(|| h.clone());
+        let pic: Element<_> = if crate::fun_ui::is_gif(p) {
+            self.chat_image(p, &still).width(w).height(hh).into()
+        } else {
+            image(h.clone()).width(w).height(hh).filter_method(image::FilterMethod::Linear).into()
+        };
+        let name = std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let bar = row![
+            text(name).size(13).color(MUTED).wrapping(text::Wrapping::None),
+            text(format!("{}×{}", *iw as u32, *ih as u32)).size(12).color(FAINT),
+            space().width(Length::Fill),
+            button(row![icon(&ICONS.maximize, 14.0, TEXT), text("Abrir no visualizador").size(13).color(TEXT)].spacing(6).align_y(Alignment::Center))
+                .padding([6, 10])
+                .style(btn_secondary)
+                .on_press(Msg::OpenPath(std::path::PathBuf::from(p))),
+            button(icon(&ICONS.x, 18.0, TEXT)).padding(6).style(btn_ghost).on_press(Msg::X(XMsg::ViewImage(None))),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .width(w.max(360.0));
+        let card = column![bar, iced::widget::opaque(container(pic).style(panel(iced::Color::BLACK, 8.0)).clip(true))].spacing(8).align_x(Alignment::Center);
+        Some(
+            iced::widget::mouse_area(container(iced::widget::opaque(card)).center(Length::Fill).style(crate::style::backdrop))
+                .on_press(Msg::X(XMsg::ViewImage(None)))
+                .into(),
+        )
     }
 
     /// Quem escreveu e o trecho da mensagem `id` da conversa aberta.
@@ -316,7 +391,6 @@ impl App {
         let mut col = column![item(&ICONS.reply, "Responder", TEXT, Msg::X(XMsg::Reply(Some(id))))].spacing(2);
         if !body.is_empty() {
             col = col.push(item(&ICONS.copy, "Copiar texto", TEXT, Msg::CopyText(body.clone())));
-            col = col.push(item(&ICONS.text_select, "Selecionar texto", TEXT, Msg::X(XMsg::Select(Some(id)))));
         }
         if can_edit {
             col = col.push(item(&ICONS.pencil, "Editar", TEXT, Msg::G(crate::guild_ui::GMsg::Edit(id))));
@@ -324,11 +398,12 @@ impl App {
         if can_delete {
             col = col.push(item(&ICONS.trash, "Apagar", BAD, Msg::Delete(id)));
         }
-        // cabe na janela
+        // abre no cursor (canto de cima à esquerda); só sobe o necessário para caber
+        let items = 1 + if body.is_empty() { 0 } else { 1 } + can_edit as usize + can_delete as usize;
         let (w, h) = unpack(WIN.load(Ordering::Relaxed));
-        let (mw, mh) = (210.0, 44.0 * 5.0 + 12.0);
+        let (mw, mh) = (210.0, items as f32 * 34.0 + 16.0);
         let x = if w > 0.0 { at.x.min(w - mw - 8.0).max(0.0) } else { at.x };
-        let y = if h > 0.0 { if at.y + mh > h { (at.y - mh).max(0.0) } else { at.y } } else { at.y };
+        let y = if h > 0.0 { at.y.min(h - mh - 8.0).max(0.0) } else { at.y };
         let menu = container(col).width(mw).padding(6).style(crate::style::modal_card);
 
         Some(
@@ -371,30 +446,17 @@ impl App {
         if sid != id {
             return None;
         }
+        // parece o texto normal. Sem altura máxima: dentro da rolagem ela fica infinita e
+        // aí o editor não segura a roda do mouse (a conversa continua rolando por cima dele)
         let ed = text_editor(content)
             .on_action(|a| Msg::X(XMsg::SelectAction(a)))
             .size(15)
-            .padding([4, 6])
+            .line_height(1.4)
+            .padding(0)
             .height(Length::Shrink)
-            // dentro da rolagem a altura máxima é infinita e o editor não desenha nada
-            .max_height(4000.0)
             .wrapping(text::Wrapping::WordOrGlyph)
             .style(crate::style::editor_select);
-        Some(
-            column![
-                ed,
-                row![
-                    text("Selecione com o mouse · Ctrl+C copia").size(11).color(FAINT),
-                    space().width(Length::Fill),
-                    button(text("Copiar").size(12).font(ui::MEDIUM)).padding([3, 10]).style(btn_secondary).on_press(Msg::X(XMsg::CopySelection)),
-                    button(text("Pronto").size(12).font(ui::MEDIUM)).padding([3, 10]).style(btn_secondary).on_press(Msg::X(XMsg::Select(None))),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(4)
-            .into(),
-        )
+        Some(ed.into())
     }
 
     /// Botões de responder e selecionar para a barra de ações da mensagem.
@@ -402,14 +464,8 @@ impl App {
         let tip = |e: iced::widget::Button<'static, Msg>, t: &'static str| -> Element<'static, Msg> {
             tooltip(e, container(text(t).size(12)).padding([4, 8]).style(toast), tooltip::Position::Top).into()
         };
-        let mut v = vec![tip(button(icon(&ICONS.reply, 15.0, MUTED)).padding(6).style(btn_ghost).on_press(Msg::X(XMsg::Reply(Some(id)))), "Responder")];
-        if has_text {
-            v.push(tip(
-                button(icon(&ICONS.text_select, 15.0, MUTED)).padding(6).style(btn_ghost).on_press(Msg::X(XMsg::Select(Some(id)))),
-                "Selecionar texto",
-            ));
-        }
-        v
+        let _ = has_text;
+        vec![tip(button(icon(&ICONS.reply, 15.0, MUTED)).padding(6).style(btn_ghost).on_press(Msg::X(XMsg::Reply(Some(id)))), "Responder")]
     }
 
     /// Pede/atualiza as prévias dos convites que aparecem nas mensagens abertas.

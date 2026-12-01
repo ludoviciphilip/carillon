@@ -972,7 +972,7 @@ impl App {
                     open = t;
                 }
                 if let Ok(v) = std::env::var("CARILLON_START_VIEW")
-                    && (v.ends_with("-reply") || v.ends_with("-select") || v.ends_with("-join") || v.ends_with("-menu"))
+                    && (v.ends_with("-reply") || v.ends_with("-select") || v.ends_with("-join") || v.ends_with("-menu") || v.ends_with("-image") || v.ends_with("-scroll"))
                 {
                     let delay: u64 = std::env::var("CARILLON_TEST_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
                     open = if delay == 0 {
@@ -1491,7 +1491,7 @@ impl App {
                 if self.editing.take().is_some() {
                     self.composer.clear();
                 }
-                if self.x.menu.take().is_some() || self.x.selecting.take().is_some() || self.x.replying.take().is_some() {
+                if self.x.menu.take().is_some() || self.x.viewer.take().is_some() || self.x.replying.take().is_some() {
                     return Task::none();
                 }
                 self.guild_menu = false;
@@ -1529,7 +1529,7 @@ impl App {
             }
             Msg::Hover(id) => {
                 self.hovered = id;
-                Task::none()
+                self.update_extras(msg_ui::XMsg::Hovered(id))
             }
             Msg::Unhover(id) => {
                 if self.hovered == Some(id) {
@@ -1962,6 +1962,9 @@ impl App {
             layers = layers.push(c);
         }
         if let Some(c) = self.share_card() {
+            layers = layers.push(c);
+        }
+        if let Some(c) = self.image_viewer() {
             layers = layers.push(c);
         }
         if let Some(c) = self.context_menu() {
@@ -2828,7 +2831,7 @@ impl App {
             let img = button(self.chat_image(p, h).width(*w).height(*hh).border_radius(10.0))
                 .padding(0)
                 .style(|_, _| button::Style::default())
-                .on_press(Msg::OpenPath(PathBuf::from(p)));
+                .on_press(Msg::X(msg_ui::XMsg::ViewImage(Some(p.clone()))));
             let save = button(
                 row![icon(&ICONS.download, 14.0, MUTED), text("Salvar").size(12)]
                     .spacing(6)

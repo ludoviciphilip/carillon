@@ -317,8 +317,8 @@ pub fn editor_bare(_: &Theme, _: iced::widget::text_editor::Status) -> iced::wid
 /// Texto de mensagem em modo de seleção: parece texto, com moldura discreta.
 pub fn editor_select(_: &Theme, _: iced::widget::text_editor::Status) -> iced::widget::text_editor::Style {
     iced::widget::text_editor::Style {
-        background: Background::Color(rgba(0xf0a84a, 0.05)),
-        border: Border { radius: 6.0.into(), width: 1.0, color: rgba(0xf0a84a, 0.35) },
+        background: Background::Color(Color::TRANSPARENT),
+        border: Border::default(),
         placeholder: FAINT,
         value: TEXT,
         selection: rgba(0xf0a84a, 0.40),
