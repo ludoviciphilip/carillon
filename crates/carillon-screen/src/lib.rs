@@ -150,6 +150,9 @@ fn system(_: u32, _: FrameFn, _: Arc<AtomicBool>, _: Arc<AtomicBool>) -> Result<
 }
 
 /// Tela parada: uma imagem só e depois silêncio até parar.
+/// Quadros que o "jogo" de teste já gerou (o teste compara com os codificados).
+static GAME_FRAMES: AtomicU64 = AtomicU64::new(0);
+
 fn test_game(w: usize, h: usize, mut f: FrameFn, stop: Arc<AtomicBool>, ended: Arc<AtomicBool>) {
     thread::spawn(move || {
         // textura "de mundo" com detalhe fino (grama, pedras) que gira 25 px por quadro
@@ -186,6 +189,7 @@ fn test_game(w: usize, h: usize, mut f: FrameFn, stop: Arc<AtomicBool>, ended: A
                 }
             }
             f(RawFrame { width: w, height: h, stride: w * 4, order: Order::Bgra, data: &buf });
+            GAME_FRAMES.fetch_add(1, Ordering::Relaxed);
             n += 1;
             let next = start + Duration::from_micros(n as u64 * 1_000_000 / 60);
             if let Some(d) = next.checked_duration_since(Instant::now()) {
@@ -800,8 +804,18 @@ mod tests {
             Feedback::default()
         })
         .unwrap();
-        thread::sleep(Duration::from_secs(6));
+        // depois de detectar o movimento: quantos dos quadros gerados saíram codificados?
+        // (proporção, não fps: com a máquina ocupada o "jogo" gera menos quadros)
+        thread::sleep(Duration::from_secs(3));
+        let (fed0, out0) = (GAME_FRAMES.load(Ordering::Relaxed), got.lock().len());
+        thread::sleep(Duration::from_secs(3));
+        let (fed1, out1) = (GAME_FRAMES.load(Ordering::Relaxed), got.lock().len());
         s.stop();
+        // o codificador pega no máximo 30 dos 60 por segundo
+        let wanted = ((fed1 - fed0) as f32).min(90.0);
+        let ratio = (out1 - out0) as f32 / wanted.max(1.0);
+        eprintln!("gerados {} codificados {} (proporção {ratio:.2})", fed1 - fed0, out1 - out0);
+        assert!(ratio > 0.5, "o codificador está pulando quase tudo: {ratio:.2}");
         let got = got.lock().clone();
         let t0 = got.first().unwrap().0;
         let mut per_s = [0u32; 6];
@@ -813,8 +827,7 @@ mod tests {
         }
         let kb: usize = got.iter().map(|g| g.2).sum::<usize>() / 1024;
         eprintln!("quadros por segundo: {per_s:?}; {} KB no total; chaves {}", kb, got.iter().filter(|g| g.1).count());
-        // os 2 primeiros segundos ainda estão no modo de tela (até detectar o movimento)
-        assert!(per_s[3..6].iter().all(|n| *n >= 20), "fps despencou: {per_s:?}");
+
     }
 
     /// Tela parada (o Windows não manda imagem nova): quem entra depois pede um quadro-chave

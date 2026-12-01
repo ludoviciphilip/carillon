@@ -552,6 +552,20 @@ impl App {
                     | window::Event::FilesHoveredLeft
                     | window::Event::CloseRequested),
                 ) => Some(Msg::Window(w)),
+                // posição do mouse e tamanho da janela para o menu de contexto (sem mensagem:
+                // re-desenhar a cada movimento do mouse seria desperdício)
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    msg_ui::set_cursor(position);
+                    None
+                }
+                iced::Event::Window(window::Event::Resized(size)) => {
+                    msg_ui::set_window_size(size);
+                    None
+                }
+                iced::Event::Window(window::Event::Opened { size, .. }) => {
+                    msg_ui::set_window_size(size);
+                    None
+                }
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => match key.as_ref() {
                     iced::keyboard::Key::Character("v" | "V") if modifiers.command() => Some(Msg::PasteKey),
                     iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) => Some(Msg::Escape),
@@ -722,6 +736,7 @@ impl App {
             self.x.replying = None;
             self.x.selecting = None;
         }
+        self.x.menu = None;
         self.view = Some(v);
         self.hovered = None;
         if !matches!(v, View::Channel(..)) {
@@ -957,9 +972,14 @@ impl App {
                     open = t;
                 }
                 if let Ok(v) = std::env::var("CARILLON_START_VIEW")
-                    && (v.ends_with("-reply") || v.ends_with("-select") || v.ends_with("-join"))
+                    && (v.ends_with("-reply") || v.ends_with("-select") || v.ends_with("-join") || v.ends_with("-menu"))
                 {
-                    open = Task::batch([open, Task::future(tokio::time::sleep(Duration::from_millis(std::env::var("CARILLON_TEST_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2500)))).map(move |_| Msg::X(msg_ui::XMsg::Test(v.clone())))]);
+                    let delay: u64 = std::env::var("CARILLON_TEST_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    open = if delay == 0 {
+                        Task::batch([open, self.extras_test(&v)])
+                    } else {
+                        Task::batch([open, Task::future(tokio::time::sleep(Duration::from_millis(delay))).map(move |_| Msg::X(msg_ui::XMsg::Test(v.clone())))])
+                    };
                 }
                 if update::enabled() {
                     open = Task::batch([
@@ -1471,7 +1491,7 @@ impl App {
                 if self.editing.take().is_some() {
                     self.composer.clear();
                 }
-                if self.x.selecting.take().is_some() || self.x.replying.take().is_some() {
+                if self.x.menu.take().is_some() || self.x.selecting.take().is_some() || self.x.replying.take().is_some() {
                     return Task::none();
                 }
                 self.guild_menu = false;
@@ -1942,6 +1962,9 @@ impl App {
             layers = layers.push(c);
         }
         if let Some(c) = self.share_card() {
+            layers = layers.push(c);
+        }
+        if let Some(c) = self.context_menu() {
             layers = layers.push(c);
         }
         if !self.toasts.is_empty() {
@@ -2777,7 +2800,11 @@ impl App {
             .padding(iced::Padding { top: if grouped { 2.0 } else { 12.0 }, bottom: 2.0, left: 6.0, right: 12.0 })
             .width(Length::Fill)
             .style(msg_hover(hovered));
-        mouse_area(content).on_enter(Msg::Hover(Some(m.id))).on_exit(Msg::Unhover(m.id)).into()
+        let mut area = mouse_area(content).on_enter(Msg::Hover(Some(m.id))).on_exit(Msg::Unhover(m.id));
+        if !m.deleted {
+            area = area.on_right_press(Msg::X(msg_ui::XMsg::Menu(Some(m.id))));
+        }
+        area.into()
     }
 
     fn file_view<'a>(&'a self, m: &'a Message, file: &'a carillon_core::FileMeta) -> Element<'a, Msg> {

@@ -1,17 +1,38 @@
 //! Extras das mensagens: responder, selecionar trechos e cartão de convite de guilda.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use carillon_core::code::GuildInvite;
 use carillon_core::guild::GuildId;
 use carillon_core::proto::GuildPreview;
 use carillon_core::MsgId;
 use iced::widget::{button, column, container, image, row, space, text, text_editor, tooltip};
-use iced::{Alignment, Color, Element, Length, Task};
+use iced::{Alignment, Color, Element, Length, Point, Size, Task};
 
 use crate::style::*;
 use crate::ui::{self, ICONS, icon};
 use crate::{App, Msg, View};
+
+static CURSOR: AtomicU64 = AtomicU64::new(0);
+static WIN: AtomicU64 = AtomicU64::new(0);
+
+fn pack(a: f32, b: f32) -> u64 {
+    ((a.to_bits() as u64) << 32) | b.to_bits() as u64
+}
+
+fn unpack(v: u64) -> (f32, f32) {
+    (f32::from_bits((v >> 32) as u32), f32::from_bits(v as u32))
+}
+
+/// Chamado pelo ouvinte de eventos (sem gerar mensagem).
+pub fn set_cursor(p: Point) {
+    CURSOR.store(pack(p.x, p.y), Ordering::Relaxed);
+}
+
+pub fn set_window_size(s: Size) {
+    WIN.store(pack(s.width, s.height), Ordering::Relaxed);
+}
 
 /// Estado dos extras (fica no `App`).
 #[derive(Default)]
@@ -22,6 +43,8 @@ pub struct MsgExtras {
     pub selecting: Option<(MsgId, text_editor::Content)>,
     /// Prévias de convites vistos nas mensagens abertas.
     pub invites: HashMap<GuildId, (GuildPreview, Option<image::Handle>)>,
+    /// Menu do botão direito aberto: mensagem e onde.
+    pub menu: Option<(MsgId, Point)>,
 }
 
 #[derive(Debug, Clone)]
@@ -33,6 +56,10 @@ pub enum XMsg {
     Join(String),
     OpenGuild(GuildId),
     Test(String),
+    /// Abre (Some) ou fecha o menu do botão direito.
+    Menu(Option<MsgId>),
+    /// Item do menu: fecha e executa.
+    Do(Box<Msg>),
 }
 
 /// Códigos `SRV…` válidos no texto (na ordem, sem repetir guilda).
@@ -119,6 +146,14 @@ impl App {
                 }
             }
             XMsg::Test(v) => return self.extras_test(&v),
+            XMsg::Menu(id) => {
+                let (cx, cy) = unpack(CURSOR.load(Ordering::Relaxed));
+                self.x.menu = id.map(|id| (id, Point::new(cx, cy)));
+            }
+            XMsg::Do(m) => {
+                self.x.menu = None;
+                return self.update(*m);
+            }
             XMsg::OpenGuild(g) => {
                 if let Some(ch) = self.first_channel(&g) {
                     return self.open_view(View::Channel(g, ch));
@@ -136,7 +171,7 @@ impl App {
             .messages
             .iter()
             .rev()
-            .find(|m| !m.outgoing && !m.body.is_empty())
+            .find(|m| !m.outgoing && if std::env::var("CARILLON_TEST_REPLY_FILE").is_ok() { m.file.is_some() } else { !m.body.is_empty() })
             .map(|m| m.id)
             .or_else(|| self.gmessages.iter().rev().find(|m| Some(m.author) != me && !m.body.is_empty()).map(|m| m.id));
         if v.ends_with("-join") {
@@ -146,11 +181,22 @@ impl App {
         let Some(id) = last else { return Task::none() };
         if v.ends_with("-reply") {
             let say = std::env::var("CARILLON_TEST_SAY").unwrap_or_else(|_| "Bora!".into());
-            return Task::done(Msg::X(XMsg::Reply(Some(id)))).chain(Task::done(Msg::Composer(say))).chain(if v.ends_with("send-reply") { Task::done(Msg::Send) } else { Task::none() });
+            let t = self.update_extras(XMsg::Reply(Some(id)));
+            self.composer = say;
+            if v.ends_with("send-reply") {
+                return Task::batch([t, self.update(Msg::Send)]);
+            }
+            return t;
+        }
+        // aplicados na hora (antes do 1º quadro): a janela de teste fica num espaço de
+        // trabalho escondido e o Wayland não redesenha depois, então a foto não mudaria
+        if v.ends_with("-menu") {
+            set_cursor(Point::new(420.0, 160.0));
+            return self.update_extras(XMsg::Menu(Some(id)));
         }
         if v.ends_with("-select") {
             let any = self.messages.iter().rev().find(|m| !m.body.is_empty()).map(|m| m.id).or_else(|| self.gmessages.iter().rev().find(|m| !m.body.is_empty()).map(|m| m.id));
-            return Task::done(Msg::X(XMsg::Select(any.or(Some(id)))));
+            return self.update_extras(XMsg::Select(any.or(Some(id))));
         }
         Task::none()
     }
@@ -192,17 +238,110 @@ impl App {
         Some((s.name_of(&m.author), body))
     }
 
-    /// Linha "↪ fulano: trecho" acima de uma resposta.
+    /// Citação no estilo do WhatsApp acima de uma resposta: barra colorida, nome, trecho
+    /// e miniatura se a original for uma imagem.
     pub(crate) fn reply_quote(&self, reply: &MsgId, color: Color) -> Element<'_, Msg> {
-        let (nick, body) = self.quote_of(reply).unwrap_or_else(|| (String::new(), "mensagem anterior".into()));
-        row![
-            icon(&ICONS.reply, 13.0, FAINT),
-            text(nick).size(13).font(ui::SEMIBOLD).color(color).wrapping(text::Wrapping::None),
-            container(text(body).size(13).color(MUTED).wrapping(text::Wrapping::None)).width(Length::Fill).clip(true),
+        let (nick, body) = self.quote_of(reply).unwrap_or_else(|| (String::new(), "Mensagem anterior (fora do histórico carregado)".into()));
+        let thumb = self.quote_thumb(reply);
+        let mut inner = row![
+            container(space().width(4).height(40)).style(move |_| container::Style {
+                background: Some(color.into()),
+                border: iced::Border { radius: 2.0.into(), ..Default::default() },
+                ..Default::default()
+            }),
+            column![
+                text(nick).size(13).font(ui::SEMIBOLD).color(color).wrapping(text::Wrapping::None),
+                text(body).size(13).color(MUTED).wrapping(text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(2)
+            .padding([6, 0])
+            .width(Length::Fill),
         ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into()
+        .spacing(10)
+        .height(Length::Shrink);
+        if let Some(h) = thumb {
+            inner = inner.push(image(h).width(48).height(48).content_fit(iced::ContentFit::Cover).border_radius(6.0));
+        }
+        container(inner.align_y(Alignment::Center))
+            .padding(iced::Padding { top: 0.0, bottom: 0.0, left: 0.0, right: 6.0 })
+            .max_width(460)
+            .height(Length::Shrink)
+            .style(|_| container::Style {
+                background: Some(Color { a: 0.05, ..Color::WHITE }.into()),
+                border: iced::Border { radius: 6.0.into(), ..Default::default() },
+                ..Default::default()
+            })
+            .clip(true)
+            .into()
+    }
+
+    /// Miniatura da mensagem citada, se for imagem já carregada.
+    fn quote_thumb(&self, id: &MsgId) -> Option<image::Handle> {
+        let path = self
+            .messages
+            .iter()
+            .find(|m| m.id == *id)
+            .and_then(|m| m.file_path.clone())
+            .or_else(|| self.gmessages.iter().find(|m| m.id == *id).and_then(|m| m.file_path.clone()))?;
+        self.media.get(&path).map(|(h, _, _)| h.clone())
+    }
+
+    /// Menu do botão direito numa mensagem.
+    pub(crate) fn context_menu(&self) -> Option<Element<'_, Msg>> {
+        let (id, at) = self.x.menu?;
+        let me = self.node.as_ref().and_then(|n| n.user_id());
+        let (body, can_edit, can_delete) = if let Some(m) = self.messages.iter().find(|m| m.id == id) {
+            (m.body.clone(), false, m.outgoing && !m.deleted)
+        } else {
+            let m = self.gmessages.iter().find(|m| m.id == id)?;
+            let mine = Some(m.author) == me;
+            let moderator = match (self.view, me) {
+                (Some(View::Channel(g, _)), Some(me)) => self
+                    .node
+                    .as_ref()
+                    .and_then(|n| n.guild(&g))
+                    .is_some_and(|s| s.perms(&me) & carillon_core::guild::perm::MANAGE_MESSAGES != 0),
+                _ => false,
+            };
+            (m.body.clone(), mine && !m.body.is_empty(), mine || moderator)
+        };
+        let item = |ic: &iced::widget::svg::Handle, label: &'static str, color: Color, m: Msg| -> Element<'static, Msg> {
+            button(row![icon(ic, 16.0, color), text(label).size(14).color(color)].spacing(10).align_y(Alignment::Center))
+                .width(Length::Fill)
+                .padding([7, 10])
+                .style(btn_ghost)
+                .on_press(Msg::X(XMsg::Do(Box::new(m))))
+                .into()
+        };
+        let mut col = column![item(&ICONS.reply, "Responder", TEXT, Msg::X(XMsg::Reply(Some(id))))].spacing(2);
+        if !body.is_empty() {
+            col = col.push(item(&ICONS.copy, "Copiar texto", TEXT, Msg::CopyText(body.clone())));
+            col = col.push(item(&ICONS.text_select, "Selecionar texto", TEXT, Msg::X(XMsg::Select(Some(id)))));
+        }
+        if can_edit {
+            col = col.push(item(&ICONS.pencil, "Editar", TEXT, Msg::G(crate::guild_ui::GMsg::Edit(id))));
+        }
+        if can_delete {
+            col = col.push(item(&ICONS.trash, "Apagar", BAD, Msg::Delete(id)));
+        }
+        // cabe na janela
+        let (w, h) = unpack(WIN.load(Ordering::Relaxed));
+        let (mw, mh) = (210.0, 44.0 * 5.0 + 12.0);
+        let x = if w > 0.0 { at.x.min(w - mw - 8.0).max(0.0) } else { at.x };
+        let y = if h > 0.0 { if at.y + mh > h { (at.y - mh).max(0.0) } else { at.y } } else { at.y };
+        let menu = container(col).width(mw).padding(6).style(crate::style::modal_card);
+
+        Some(
+            iced::widget::mouse_area(
+                container(iced::widget::opaque(menu))
+                    .padding(iced::Padding { top: y, left: x, right: 0.0, bottom: 0.0 })
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_press(Msg::X(XMsg::Menu(None)))
+            .on_right_press(Msg::X(XMsg::Menu(None)))
+            .into(),
+        )
     }
 
     /// Barra "Respondendo a fulano" em cima da caixa de texto.

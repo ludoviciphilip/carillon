@@ -303,7 +303,7 @@ impl App {
                 let u = self.state(&g).and_then(|s| guild::sorted_members(s).into_iter().map(|m| m.user).find(|u| Some(*u) != me))?;
                 return Some(Task::batch([open, self.update_guild(GMsg::Member(g, u))]));
             }
-            _ if v.ends_with("-reply") || v.ends_with("-select") => {}
+            _ if v.ends_with("-reply") || v.ends_with("-select") || v.ends_with("-menu") => {}
             _ => return None,
         }
         Some(open)
@@ -1180,7 +1180,11 @@ impl App {
                     msg_hover(hovered)(t)
                 }
             });
-        mouse_area(content).on_enter(Msg::Hover(Some(m.id))).on_exit(Msg::Unhover(m.id)).into()
+        mouse_area(content)
+            .on_enter(Msg::Hover(Some(m.id)))
+            .on_exit(Msg::Unhover(m.id))
+            .on_right_press(Msg::X(crate::msg_ui::XMsg::Menu(Some(m.id))))
+            .into()
     }
 
     /// Texto da mensagem com as menções destacadas (mostra o apelido; clicável).
