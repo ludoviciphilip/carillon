@@ -51,3 +51,11 @@ gh release create "v$V" --title "Carillon $V" --notes-file "$NOTES" \
   "$OUT/Carillon-x86_64.AppImage" "$OUT/carillon_${V}_amd64.deb" "$OUT/carillon-bin-$V-1-x86_64.pkg.tar.zst" \
   "$OUT/carillon-$V-linux-x86_64.tar.gz" "$OUT/carillon-linux-x86_64" \
   "$OUT/latest.json" "$OUT/latest.json.sig"
+
+# faxina: guarda só os 3 últimos releases em dist/ e não deixa o target/ passar de 40 GB
+# (o build de testes acumula cópias velhas a cada mudança; chegou a 300 GB)
+ls -d dist/release-* 2>/dev/null | sort -V | head -n -3 | xargs -r rm -rf
+if [ "$(du -s --block-size=1G target 2>/dev/null | cut -f1)" -gt 40 ]; then
+  echo "target/ passou de 40 GB: limpando o build de desenvolvimento"
+  cargo clean --profile dev -q
+fi
